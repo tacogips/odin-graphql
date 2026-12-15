@@ -111,6 +111,14 @@ check_var_refs :: proc(w: ^Walk, a: ^Ast_Value, t: Type_Ref, loc_has_default: bo
 			}
 		}
 	case .Object:
+		// Duplicate keys are invalid for every object literal, JSON included.
+		for i in 0 ..< len(a.fields) {
+			for k in 0 ..< i {
+				if a.fields[k].name == a.fields[i].name {
+					return fail(w.c, .Validation)
+				}
+			}
+		}
 		td, found := find_type(&w.srv.schema, inner.name)
 		if found && td.kind == .Input_Object {
 			for i in 0 ..< len(a.fields) {
@@ -147,14 +155,21 @@ check_var_refs :: proc(w: ^Walk, a: ^Ast_Value, t: Type_Ref, loc_has_default: bo
 
 // Converts a literal into a Value, resolving variables to their bound values.
 @(private)
-ast_to_value :: proc(w: ^Walk, a: Ast_Value) -> Value {
+ast_to_value :: proc(w: ^Walk, a: Ast_Value, nested := false) -> Value {
 	switch a.kind {
 	case .Var:
 		i := find_var(w, a.s)
 		if i < 0 {
 			return {}
 		}
-		return w.vars[i].value
+		v := w.vars[i].value
+		// A variable used directly as an argument is borrowed unchanged. One
+		// embedded in a literal is copied by the coercion that follows, so its
+		// composite nodes are charged again as new input values.
+		if nested && (v.kind == .List || v.kind == .Object) {
+			charge(w.c, .Input_Nodes, count_nodes(v))
+		}
+		return v
 	case .Null: return v_null()
 	case .Bool: return v_bool(a.b)
 	case .Int: return v_int(a.i)
@@ -165,14 +180,14 @@ ast_to_value :: proc(w: ^Walk, a: Ast_Value) -> Value {
 		items := make([]Value, len(a.items))
 		for it, i in a.items {
 			if len(items) == len(a.items) {
-				items[i] = ast_to_value(w, it)
+				items[i] = ast_to_value(w, it, true)
 			}
 		}
 		return v_list(items)
 	case .Object:
 		fields := make([dynamic]Field_Value, 0, len(a.fields))
 		for f in a.fields {
-			v := ast_to_value(w, f.value)
+			v := ast_to_value(w, f.value, true)
 			if v.kind != .Absent {
 				append(&fields, Field_Value{f.name, v})
 			}
@@ -238,8 +253,12 @@ coerce_args :: proc(w: ^Walk, defs: []Input_Field, supplied: []Ast_Arg) -> (Valu
 			}
 		}
 		val: Value
+		direct_var := idx >= 0 && supplied[idx].value.kind == .Var
 		if idx >= 0 {
 			val = ast_to_value(w, supplied[idx].value)
+			if failed(w.c) {
+				return {}, false
+			}
 		}
 		if val.kind == .Absent {
 			if d.has_default {
@@ -254,6 +273,15 @@ coerce_args :: proc(w: ^Walk, defs: []Input_Field, supplied: []Ast_Arg) -> (Valu
 			} else if is_nn(d.type) {
 				return {}, fail(w.c, .Coercion)
 			}
+			continue
+		}
+		if direct_var {
+			// Already coerced to the variable's type, which check_var_refs proved
+			// compatible with this location. Borrow it; only null needs a check.
+			if val.kind == .Null && is_nn(d.type) {
+				return {}, fail(w.c, .Coercion)
+			}
+			append(&out, Field_Value{d.name, val})
 			continue
 		}
 		r, ok := coerce_value(w.c, w.srv, val, d.type, false, 1)

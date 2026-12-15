@@ -124,8 +124,10 @@ resolve :: proc(
 	case "echo":
 		v, _ := gql.value_get(args, "v")
 		return v, .None
-	case "boom":
+	case "boom", "boomNN":
 		return {}, .Failed
+	case "badNN":
+		return gql.v_str("not an int"), .None // wrong shape for a non-null Int
 	case "bad":
 		return gql.v_int(5), .None // wrong shape for a list result
 	case "pair":
@@ -180,6 +182,8 @@ schema_queries := [?]gql.Root {
 	{name = "rows", result = gql.ty_list_nn_items("Row"), resolve = resolve},
 	{name = "echo", args = {{name = "v", type = gql.ty("JSON")}}, result = gql.ty("JSON"), resolve = resolve},
 	{name = "boom", result = gql.ty("Int"), resolve = resolve},
+	{name = "boomNN", result = gql.ty_nn("Int"), resolve = resolve},
+	{name = "badNN", result = gql.ty_nn("Int"), resolve = resolve},
 	{name = "bad", result = gql.ty_list("Int"), resolve = resolve},
 	{name = "big", result = gql.ty_list("Int"), resolve = resolve},
 	{name = "pair", result = gql.ty("Pair"), resolve = resolve},

@@ -314,8 +314,8 @@ Envelope :: struct {
 
 @(private)
 decode_envelope :: proc(c: ^Ctx, body: string) -> (env: Envelope, ok: bool) {
-	if len(body) > c.limits.body_bytes {
-		return {}, fail(c, .Resource_Limit, .Body_Bytes)
+	if !within(c, .Body_Bytes, len(body), c.limits.body_bytes) {
+		return {}, false
 	}
 	if !utf8.valid_string(body) {
 		return {}, fail(c, .Bad_Request)
@@ -470,7 +470,7 @@ out_put :: proc(o: ^Out, s: string) -> bool {
 	if o.over {
 		return false
 	}
-	if len(s) > o.limit - len(o.data) {
+	if o.limit < 0 || !budget_can_charge(u64(o.limit), u64(len(o.data)), u64(len(s))) {
 		o.over = true
 		return false
 	}
@@ -483,7 +483,7 @@ out_byte :: proc(o: ^Out, b: byte) -> bool {
 	if o.over {
 		return false
 	}
-	if len(o.data) >= o.limit {
+	if o.limit < 0 || !budget_can_charge(u64(o.limit), u64(len(o.data)), 1) {
 		o.over = true
 		return false
 	}

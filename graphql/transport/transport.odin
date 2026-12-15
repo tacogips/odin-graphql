@@ -24,6 +24,7 @@ Identify_Proc :: #type proc(ctx: rawptr, headers: []Header, arena: mem.Allocator
 Serve_Error :: enum u8 {
 	None,
 	Invalid_Limits,
+	Invalid_Config, // nil server or identify callback
 	Accept_Failed,
 	Out_Of_Memory,
 	Io,
@@ -63,6 +64,7 @@ Reject :: struct {
 	code:   gql.Error_Code,
 	limit:  gql.Limit_Kind,
 	allow:  bool,
+	oom:    bool, // scratch allocation failed; reported as Serve_Error.Out_Of_Memory
 }
 
 @(private)
@@ -99,17 +101,18 @@ eq_fold :: proc(a, b: string) -> bool {
 // Validates the media type: application/json with optional charset=utf-8.
 @(private)
 content_type_ok :: proc(v: string) -> bool {
-	parts, _ := strings.split(v, ";", context.temp_allocator)
-	if len(parts) == 0 || !eq_fold(strings.trim_space(parts[0]), "application/json") {
+	semi := strings.index_byte(v, ';')
+	media := v if semi < 0 else v[:semi]
+	if !eq_fold(strings.trim_space(media), "application/json") {
 		return false
 	}
-	if len(parts) == 1 {
+	if semi < 0 {
 		return true
 	}
-	if len(parts) != 2 {
+	p := strings.trim_space(v[semi + 1:])
+	if strings.index_byte(p, ';') >= 0 {
 		return false
 	}
-	p := strings.trim_space(parts[1])
 	eq := strings.index_byte(p, '=')
 	if eq < 0 || !eq_fold(strings.trim_space(p[:eq]), "charset") {
 		return false
@@ -139,19 +142,44 @@ parse_head :: proc(block: string, allocator: mem.Allocator) -> (h: Head, rej: Re
 			return {}, bad_request(), false
 		}
 	}
-	lines, _ := strings.split(block, "\r\n", context.temp_allocator)
-	if len(lines) < 1 {
+	// No allocation until the header slice: lines are scanned in place.
+	request_line := block
+	rest := ""
+	more := false
+	if eol := strings.index(block, "\r\n"); eol >= 0 {
+		request_line = block[:eol]
+		rest = block[eol + 2:]
+		more = true
+	}
+	sp1 := strings.index_byte(request_line, ' ')
+	if sp1 < 0 {
 		return {}, bad_request(), false
 	}
-	rl, _ := strings.split(lines[0], " ", context.temp_allocator)
-	if len(rl) != 3 || !is_token(rl[0]) || rl[2] != "HTTP/1.1" || len(rl[1]) == 0 || rl[1][0] != '/' {
+	sp2 := strings.index_byte(request_line[sp1 + 1:], ' ')
+	if sp2 < 0 {
 		return {}, bad_request(), false
 	}
-	h.method = rl[0]
-	h.target = rl[1]
-	hs := make([dynamic]Header, 0, len(lines), allocator)
+	method := request_line[:sp1]
+	target := request_line[sp1 + 1:][:sp2]
+	version := request_line[sp1 + 1:][sp2 + 1:]
+	if !is_token(method) || version != "HTTP/1.1" || len(target) == 0 || target[0] != '/' {
+		return {}, bad_request(), false
+	}
+	h.method = method
+	h.target = target
+	hs, merr := make([dynamic]Header, 0, strings.count(block, "\r\n") + 1, allocator)
+	if merr != nil {
+		return {}, Reject{status = 500, code = .Internal, oom = true}, false
+	}
 	have_host, have_cl := false, false
-	for line in lines[1:] {
+	for more {
+		line := rest
+		if eol := strings.index(rest, "\r\n"); eol >= 0 {
+			line = rest[:eol]
+			rest = rest[eol + 2:]
+		} else {
+			more = false
+		}
 		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {
 			return {}, bad_request(), false
 		}
@@ -164,7 +192,9 @@ parse_head :: proc(block: string, allocator: mem.Allocator) -> (h: Head, rej: Re
 			return {}, bad_request(), false
 		}
 		value := strings.trim(line[colon + 1:], " \t")
-		append(&hs, Header{name, value})
+		if _, aerr := append(&hs, Header{name, value}); aerr != nil {
+			return {}, Reject{status = 500, code = .Internal, oom = true}, false
+		}
 		switch {
 		case eq_fold(name, "host"):
 			if have_host {
@@ -250,9 +280,14 @@ write_response :: proc(sock: net.TCP_Socket, status: int, body: []byte, allow: b
 }
 
 @(private)
-reject_response :: proc(sock: net.TCP_Socket, rej: Reject, allocator: mem.Allocator) {
-	resp := gql.error_response(rej.code, rej.limit, allocator)
-	defer gql.destroy_response(&resp, allocator)
+reject_response :: proc(sock: net.TCP_Socket, rej: Reject) {
+	// Fixed bodies are built in a stack buffer, never on the (possibly
+	// exhausted) request allocator, so an out-of-memory reply is still valid
+	// JSON. The envelope is at most MIN_RESPONSE_BYTES; the rest is growth slack.
+	storage: [4096]byte
+	stack: mem.Arena
+	mem.arena_init(&stack, storage[:])
+	resp := gql.error_response(rej.code, rej.limit, mem.arena_allocator(&stack))
 	write_response(sock, rej.status, resp.body, rej.allow)
 }
 
@@ -285,6 +320,9 @@ serve_one :: proc(
 	status: int,
 	err: Serve_Error,
 ) {
+	if server == nil || identify == nil {
+		return 0, .Invalid_Config
+	}
 	if gql.validate_limits(limits) != .None {
 		return 0, .Invalid_Limits
 	}
@@ -315,9 +353,12 @@ serve_connection :: proc(
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 
-	reply :: proc(client: net.TCP_Socket, rej: Reject, allocator: mem.Allocator) -> (int, Serve_Error) {
-		reject_response(client, rej, allocator)
-		return rej.status, .None
+	reply :: proc(client: net.TCP_Socket, rej: Reject, _: mem.Allocator) -> (int, Serve_Error) {
+		reject_response(client, rej)
+		if rej.oom {
+			return rej.status, Serve_Error.Out_Of_Memory
+		}
+		return rej.status, Serve_Error.None
 	}
 
 	// 1. Header block.
@@ -360,7 +401,7 @@ serve_connection :: proc(
 		return reply(client, Reject{status = 415, code = .Bad_Request}, allocator)
 	}
 	// 5. Body size before allocation.
-	if head.content_length > u64(limits.body_bytes) {
+	if !gql.budget_can_charge(u64(limits.body_bytes), 0, head.content_length) {
 		return reply(client, Reject{status = 413, code = .Resource_Limit, limit = .Body_Bytes}, allocator)
 	}
 	// 6. Identity before the body is read.
@@ -372,7 +413,7 @@ serve_connection :: proc(
 	want := int(head.content_length)
 	body, merr := make([]byte, want, allocator)
 	if merr != nil {
-		reject_response(client, Reject{status = 500, code = .Internal}, allocator)
+		reject_response(client, Reject{status = 500, code = .Internal})
 		return 500, .Out_Of_Memory
 	}
 	defer delete(body, allocator)
@@ -388,7 +429,7 @@ serve_connection :: proc(
 	// 8. Execute and map the outcome.
 	resp, xerr := gql.execute_json(server, principal, body, limits, allocator)
 	if xerr != .None {
-		reject_response(client, Reject{status = 500, code = .Internal}, allocator)
+		reject_response(client, Reject{status = 500, code = .Internal})
 		if xerr == .Out_Of_Memory {
 			return 500, Serve_Error.Out_Of_Memory
 		}

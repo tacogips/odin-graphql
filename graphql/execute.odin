@@ -101,7 +101,15 @@ Exec :: struct {
 	o:         Out,
 	errs:      [dynamic]Exec_Err,
 	path:      [dynamic]Path_Seg,
+	err_bytes: int, // bytes the final `,"errors":[...]` section will occupy
 }
+
+// `{"data":` plus the closing `}` around the assembled response.
+@(private)
+DATA_WRAPPER_BYTES :: 9
+// `,"errors":[` plus the closing `]`.
+@(private)
+ERRORS_WRAPPER_BYTES :: 12
 
 @(private)
 error_json :: proc(o: ^Out, code: Error_Code, limit: Limit_Kind, path: []Path_Seg) {
@@ -155,8 +163,7 @@ run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string) -> 
 	if !ok {
 		return rejected_response(c.code, c.limit, false)
 	}
-	if len(env.query) > c.limits.document_bytes {
-		fail(c, .Resource_Limit, .Document_Bytes)
+	if !within(c, .Document_Bytes, len(env.query), c.limits.document_bytes) {
 		return rejected_response(c.code, c.limit, false)
 	}
 	toks, lok := lex(c, env.query)
@@ -191,12 +198,19 @@ run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string) -> 
 	for p in planned {
 		total += len(p.root.children)
 	}
-	lifecycle_begin(&lc, total, c.limits.root_fields)
+	// An illegal lifecycle transition is an engine defect: fail closed.
+	if !lifecycle_begin(&lc, total, c.limits.root_fields) {
+		fail(c, .Internal)
+		return rejected_response(c.code, c.limit, false)
+	}
 	for p, oi in planned {
 		for ch, key in p.root.children {
 			dec := call_authorize(c, srv, principal, p.kind, ch.field, ch.args)
 			included := oi == sel && ch.first_seq >= 0
-			lifecycle_check(&lc, key, true, dec == .Allow, included, 1)
+			if !lifecycle_check(&lc, key, true, dec == .Allow, included, 1) {
+				fail(c, .Internal)
+				return rejected_response(c.code, c.limit, false)
+			}
 			if lc.phase == .Rejected {
 				if lc.failure == .Resource_Limit {
 					fail(c, .Resource_Limit, .Root_Fields)
@@ -207,7 +221,9 @@ run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string) -> 
 			}
 		}
 	}
-	lifecycle_seal(&lc)
+	if !lifecycle_seal(&lc) {
+		fail(c, .Internal)
+	}
 	if failed(c) {
 		return rejected_response(c.code, c.limit, false)
 	}
@@ -405,7 +421,27 @@ ex_string :: proc(e: ^Exec, s: string) -> bool {
 
 @(private)
 record_error :: proc(e: ^Exec, code: Error_Code) {
+	// Charge the error's final size now: the data section plus the wrapper and
+	// the errors section must fit response_bytes before any later root starts.
+	sized := Out {
+		limit = e.c.limits.response_bytes,
+	}
+	error_json(&sized, code, .None, e.path[:])
+	if sized.over {
+		e.o.over = true
+		fail(e.c, .Resource_Limit, .Response_Bytes)
+	}
+	if len(e.errs) == 0 {
+		e.err_bytes = ERRORS_WRAPPER_BYTES
+	} else {
+		e.err_bytes += 1 // separating comma
+	}
+	e.err_bytes += len(sized.data)
 	append(&e.errs, Exec_Err{code, slice.clone(e.path[:])})
+	// Later writes see the tightened limit. The bytes already written are
+	// compared once the root finishes (see execute_plan), because a failed
+	// subtree can still be trimmed away before then.
+	e.o.limit = e.c.limits.response_bytes - DATA_WRAPPER_BYTES - e.err_bytes
 }
 
 @(private)
@@ -659,6 +695,15 @@ exec_root :: proc(e: ^Exec, node: ^Pnode, kind: Op_Kind, first: bool) -> Res {
 		return .Terminal
 	}
 	v, rerr := call_resolve(e.c, e.srv, e.principal, root, kind, node.field, node.args)
+	if rerr != .None && is_nn(node.ftype) {
+		// The whole data section becomes null: write nothing for this root so a
+		// near-full buffer cannot replace the resolver failure.
+		append(&e.path, Path_Seg{key = node.key})
+		if e.c.arena.oom {return .Terminal}
+		record_error(e, .Resolver)
+		pop(&e.path)
+		return .Bubble
+	}
 	if !first && !ex_byte(e, ',') {
 		return .Terminal
 	}
@@ -687,7 +732,7 @@ execute_plan :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, op: Planned_Op, l
 		c         = c,
 		srv       = srv,
 		principal = principal,
-		o         = Out{limit = c.limits.response_bytes},
+		o         = Out{limit = c.limits.response_bytes - DATA_WRAPPER_BYTES},
 	}
 	ex_byte(&e, '{')
 	data_null := false
@@ -701,19 +746,35 @@ execute_plan :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, op: Planned_Op, l
 			data_null = true
 		}
 		if c.arena.oom {return {}}
-		lifecycle_dispatch(lc, 0, r != .Ok)
+		// Errors recorded by this root tighten the data limit; the root's final
+		// bytes and the closing brace must still fit before another resolver
+		// may start.
+		if !data_null && r != .Terminal && (e.o.limit < 0 || !budget_can_charge(u64(e.o.limit), u64(len(e.o.data)), 1)) {
+			e.o.over = true
+			fail(c, .Resource_Limit, .Response_Bytes)
+			r = .Terminal
+		}
+		if _, dok := lifecycle_dispatch(lc, 0, r != .Ok); !dok {
+			fail(c, .Internal)
+			break
+		}
 		if c.arena.oom {return {}}
 	}
-	lifecycle_finish(lc)
+	if !lifecycle_finish(lc) {
+		fail(c, .Internal)
+	}
 	if c.code == .Resource_Limit {
 		return rejected_response(c.code, c.limit, true)
 	}
 	if failed(c) {
 		return rejected_response(.Internal, .None, true)
 	}
-	ex_byte(&e, '}')
-	if e.o.over {
-		return rejected_response(.Resource_Limit, .Response_Bytes, true)
+	if !data_null {
+		// A null data section discards e.o; nothing more is written to it.
+		ex_byte(&e, '}')
+		if e.o.over {
+			return rejected_response(.Resource_Limit, .Response_Bytes, true)
+		}
 	}
 
 	// Assemble data and errors within response_bytes.

@@ -89,3 +89,39 @@ EOF, and zero resolver calls. After sending its response the server shuts down
 the write side and discards queued bytes without waiting, up to 32 reads of
 8 KiB. Response delivery to peers that continue sending beyond that bound
 is not guaranteed.
+
+## Round 2 regression tests (`tests/round2_test.odin`)
+
+The initial 50-test run exposed three malformed requests and two incorrect
+expectations about arena cleanup. The corrected tests concatenate JSON fragments
+literally. Both sweeps continue until a failure-free run and check for leaks
+at every allocation point. Failed cache allocations during arena destruction
+allow a successful result when the arena frees the block directly.
+
+The tests cover these boundaries.
+
+- Reused variable: 900 `Value`s are about 86 KiB, so 39 extra copies would
+  add over 3 MiB of peak allocation; the test allows 512 KiB.
+- Embedded variable: one `[$v]` costs 901 decoded + 901 copied nodes (fits
+  10000); twenty cost about 18000 (refused as `input_value_nodes`).
+- Wrapper: `response_bytes` 512 leaves 503 for data. `{"<500 a>":1` is 505.
+- Non-null failure: `{"<496 a>":-1` is 502, plus `}` is 503 (fits); 497 does
+  not. The `boomNN` error object is 80 bytes.
+- Error accounting: the `boom` error object is 78 bytes, its section wrapper
+  12, so data may hold 512 - 9 - 12 - 78 = 413. `{"<L>":-1,"boom":null}` is
+  L + 19: L = 394 gives a response of exactly 512 bytes, L = 395 stops before
+  the third root.
+
+| Test | Finding |
+| --- | --- |
+| `duplicate_literal_keys_are_rejected` | F3 |
+| `reused_variable_does_not_amplify_arena`, `variable_inside_literal_is_charged_per_copy` | F4 |
+| `wrapper_bytes_are_reserved_before_later_roots`, `nonnull_root_failure_is_not_replaced_by_buffer_pressure`, `error_bytes_are_charged_before_later_roots` | F6 |
+| `mount_default_cycle_and_depth`, `mount_allocation_failure_sweep` | F1, F5 |
+| `transport_requires_server_and_identify` | F7 |
+| `transport_allocation_failure_sweep` | F2 |
+| `nonnull_root_failure_halts_dispatch`, `omitted_variable_in_literal_uses_default_and_null_suppresses_it`, `unselected_operation_variables_are_coerced`, `authorize_error_fails_closed`, `transport_internal_failure_maps_to_500`, `transport_cases_a_b_c_over_tcp` | F9 |
+
+The mount tests also cover input objects in output position, excessive wrapper
+depth and a 512-element default. Resolvers allocating from their arena parameter
+are still outside these sweeps.

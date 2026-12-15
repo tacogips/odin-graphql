@@ -57,3 +57,35 @@ written, with the interpretation choices listed under "Decisions and deviations"
   not a parameter.
 - **HTTP status.** `INTERNAL` maps to 500 only for rejected or null-data
   outcomes; partial data containing an `INTERNAL` error stays 200.
+
+## Round 2 (review.md F1 to F9)
+
+The production changes passed the 27 verification checks and loopback example.
+[Review round 2](review-r2.md) identified five failing tests. The coordinator corrected
+the request fixtures and allocator expectations and expanded the mount sweep.
+
+| Finding | Change |
+| --- | --- |
+| F1 | `validate_schema` and `check_defaults` take mount's `^Req_Arena`; the colour array is checked and `Out_Of_Memory` returned; input-type cycles are checked before any default is coerced. |
+| F2 | `transport` no longer touches `context.temp_allocator`: request line and headers are scanned in place, header allocations are checked (`Reject.oom` gives 500 and `Serve_Error.Out_Of_Memory`), fixed error bodies are built in a 4 KiB stack arena so an exhausted request allocator cannot yield an empty body. |
+| F3 | `check_var_refs` rejects duplicate keys in every object literal (JSON targets included). |
+| F4 | `coerce_args` borrows a variable used directly as an argument (null still fails a non-null location). A variable embedded in a list or object literal is copied, so its composite nodes are charged to `input_value_nodes` per copy. |
+| F5 | `input_cycle` follows a default only when it builds an input object (`default_instantiates`); `count_nodes_within` and `default_instantiates` are bounded by `limits.depth`. |
+| F6 | `{"data":` and `}` (9 bytes) are reserved in `Exec.o`. Each error's final size is charged when recorded, so the data allowance shrinks and a root that no longer fits (including the closing brace) stops dispatch. A failing non-null root writes nothing, and `}` is skipped when data is null. `out_put`, `out_byte`, body, document and Content-Length checks use `budget_can_charge`. |
+| F7 | `serve_one` returns `Invalid_Config` for a nil server or identify callback. Drain after early refusal was done by the coordinator. |
+| F8 | `execute.odin` checks every `lifecycle_*` result and fails closed with `INTERNAL`. `verify.py` (`_apalache-out/`) is left to the coordinator. |
+| F9 | Regression tests in `tests/round2_test.odin`; harness gains `boomNN` and `badNN` roots. |
+
+### Decisions
+
+- **Errors are budgeted before later roots run.** The error section (12 bytes
+  plus each error object and separators) is subtracted from the data allowance
+  as soon as an error is recorded. The check on the finished root includes the
+  closing `}`. A request whose partial output can no longer fit stops with
+  `RESOURCE_LIMIT` (`response_bytes`) and `"data":null` rather than running
+  more roots first.
+- **Variables inside literals are charged, not borrowed.** A nested variable is
+  copied by coercion, so each composite copy costs its node count. A scalar
+  variable inside a literal is free as before.
+- **Not changed.** The dispatch `cost = 0` and the authorization order
+  deviations (see above) stand; they are disclosed, not defects.

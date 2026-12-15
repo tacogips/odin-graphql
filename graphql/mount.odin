@@ -21,7 +21,7 @@ mount :: proc(schema: Schema, authorize: Authorize_Proc, host: rawptr, limits: L
 		host      = host,
 		limits    = limits,
 	}
-	err = validate_schema(&srv)
+	err = validate_schema(&srv, &ra)
 	if ra.oom {
 		return {}, .Out_Of_Memory
 	}
@@ -125,7 +125,7 @@ check_input_fields :: proc(srv: ^Server, fields: []Input_Field) -> Config_Error 
 }
 
 @(private)
-check_defaults :: proc(srv: ^Server, fields: []Input_Field) -> Config_Error {
+check_defaults :: proc(srv: ^Server, fields: []Input_Field, ra: ^Req_Arena) -> Config_Error {
 	for f in fields {
 		if !f.has_default {
 			continue
@@ -134,20 +134,73 @@ check_defaults :: proc(srv: ^Server, fields: []Input_Field) -> Config_Error {
 			return .Bad_Default
 		}
 		c: Ctx
-		ra := Req_Arena{}
-		ctx_init(&c, srv.limits, &ra)
-		if !charge(&c, .Input_Nodes, count_nodes(f.default)) {
+		ctx_init(&c, srv.limits, ra)
+		// Bound the recursion by `depth` before anything walks the default.
+		n, nested := count_nodes_within(f.default, 1, srv.limits.depth)
+		if !nested || !charge(&c, .Input_Nodes, n) {
 			return .Bad_Default
 		}
 		if _, ok := coerce_value(&c, srv, f.default, f.type, false, 1); !ok {
+			if ra.oom {
+				return .Out_Of_Memory
+			}
 			return .Bad_Default
 		}
 	}
 	return .None
 }
 
+// Node count of a host default, refusing nesting deeper than `max_depth`.
 @(private)
-validate_schema :: proc(srv: ^Server) -> Config_Error {
+count_nodes_within :: proc(v: Value, depth, max_depth: int) -> (n: int, ok: bool) {
+	if depth > max_depth {
+		return 0, false
+	}
+	n = 1
+	switch v.kind {
+	case .List:
+		for it in v.items {
+			k, kok := count_nodes_within(it, depth + 1, max_depth)
+			if !kok {
+				return 0, false
+			}
+			n += k
+		}
+	case .Object:
+		for f in v.fields {
+			k, kok := count_nodes_within(f.value, depth + 1, max_depth)
+			if !kok {
+				return 0, false
+			}
+			n += k
+		}
+	case .Absent, .Null, .Bool, .Int, .Float, .String, .Enum:
+	}
+	return n, true
+}
+
+// True when applying the default constructs at least one input object, which
+// is what makes a default cycle expand without bound. `[]` and `null` do not.
+@(private)
+default_instantiates :: proc(v: Value, depth, max_depth: int) -> bool {
+	if depth > max_depth {
+		return true // too deep to accept; the cycle check reports it
+	}
+	switch v.kind {
+	case .Object: return true
+	case .List:
+		for it in v.items {
+			if default_instantiates(it, depth + 1, max_depth) {
+				return true
+			}
+		}
+	case .Absent, .Null, .Bool, .Int, .Float, .String, .Enum:
+	}
+	return false
+}
+
+@(private)
+validate_schema :: proc(srv: ^Server, ra: ^Req_Arena) -> Config_Error {
 	s := &srv.schema
 	if len(s.queries) == 0 {
 		return .No_Query_Roots
@@ -240,29 +293,17 @@ validate_schema :: proc(srv: ^Server) -> Config_Error {
 			}
 		}
 	}
-	// Defaults, after all references are known to resolve.
-	for i in 0 ..< len(s.types) {
-		if s.types[i].kind == .Input_Object {
-			if e := check_defaults(srv, s.types[i].inputs); e != .None {
-				return e
-			}
-		}
-	}
-	for kind in Op_Kind {
-		roots := kind == .Query ? s.queries : s.mutations
-		for r in roots {
-			if e := check_defaults(srv, r.args); e != .None {
-				return e
-			}
-		}
-	}
-	// Cycles among input types.
+	// Cycles among input types come first: an expanding default cycle must be
+	// rejected before any default is coerced, or coercion would recurse into it.
 	n := len(s.types)
 	for mode in 0 ..< 2 {
 		color := make([]u8, n)
+		if len(color) != n || ra.oom {
+			return .Out_Of_Memory
+		}
 		for i in 0 ..< n {
 			if s.types[i].kind == .Input_Object && color[i] == 0 {
-				if input_cycle(s, i, mode, color) {
+				if input_cycle(s, i, mode, color, srv.limits.depth) {
 					if mode == 0 {
 						return .Input_Cycle
 					}
@@ -271,19 +312,35 @@ validate_schema :: proc(srv: ^Server) -> Config_Error {
 			}
 		}
 	}
+	// Defaults, after all references are known to resolve.
+	for i in 0 ..< len(s.types) {
+		if s.types[i].kind == .Input_Object {
+			if e := check_defaults(srv, s.types[i].inputs, ra); e != .None {
+				return e
+			}
+		}
+	}
+	for kind in Op_Kind {
+		roots := kind == .Query ? s.queries : s.mutations
+		for r in roots {
+			if e := check_defaults(srv, r.args, ra); e != .None {
+				return e
+			}
+		}
+	}
 	return .None
 }
 
 // mode 0: impossible required cycles; mode 1: expanding default cycles.
 @(private)
-input_cycle :: proc(s: ^Schema, idx: int, mode: int, color: []u8) -> bool {
+input_cycle :: proc(s: ^Schema, idx: int, mode: int, color: []u8, max_depth: int) -> bool {
 	color[idx] = 1
 	for f in s.types[idx].inputs {
 		follow := false
 		if mode == 0 {
 			follow = len(f.type.wrap) == 1 && f.type.wrap[0] == .Non_Null && !f.has_default
 		} else {
-			follow = f.has_default && f.default.kind != .Null
+			follow = f.has_default && default_instantiates(f.default, 1, max_depth)
 		}
 		if !follow {
 			continue
@@ -293,7 +350,7 @@ input_cycle :: proc(s: ^Schema, idx: int, mode: int, color: []u8) -> bool {
 				if color[j] == 1 {
 					return true
 				}
-				if color[j] == 0 && input_cycle(s, j, mode, color) {
+				if color[j] == 0 && input_cycle(s, j, mode, color, max_depth) {
 					return true
 				}
 			}

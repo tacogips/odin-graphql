@@ -233,7 +233,8 @@ send_all :: proc(sock: net.TCP_Socket, data: []byte) -> bool {
 
 @(private)
 write_response :: proc(sock: net.TCP_Socket, status: int, body: []byte, allow: bool) -> bool {
-	sb := strings.builder_make(context.temp_allocator)
+	header: [256]byte
+	sb := strings.builder_from_bytes(header[:])
 	strings.write_string(&sb, "HTTP/1.1 ")
 	strings.write_int(&sb, status)
 	strings.write_byte(&sb, ' ')
@@ -253,6 +254,22 @@ reject_response :: proc(sock: net.TCP_Socket, rej: Reject, allocator: mem.Alloca
 	resp := gql.error_response(rej.code, rej.limit, allocator)
 	defer gql.destroy_response(&resp, allocator)
 	write_response(sock, rej.status, resp.body, rej.allow)
+}
+
+// A close with queued request bytes can reset the connection and truncate a
+// response already sent. Finish the reply, then discard only data immediately
+// available. Bound the work even for a continuously writing peer.
+@(private)
+finish_connection :: proc(client: net.TCP_Socket) {
+	defer net.close(client)
+	if net.shutdown(client, .Send) != nil || net.set_blocking(client, false) != nil {
+		return
+	}
+	buf: [8192]byte
+	for _ in 0 ..< 32 {
+		n, err := net.recv_tcp(client, buf[:])
+		if err != nil || n <= 0 {return}
+	}
 }
 
 // Accepts one connection, serves at most one request and closes it. Returns
@@ -275,7 +292,7 @@ serve_one :: proc(
 	if aerr != nil {
 		return 0, .Accept_Failed
 	}
-	defer net.close(client)
+	defer finish_connection(client)
 	net.set_option(client, .Receive_Timeout, IO_TIMEOUT)
 	net.set_option(client, .Send_Timeout, IO_TIMEOUT)
 	return serve_connection(client, server, identify, identify_ctx, limits, allocator)

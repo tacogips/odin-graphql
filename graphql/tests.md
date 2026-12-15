@@ -3,7 +3,7 @@
 ## Verification
 
 `mise run test` passed on macOS arm64 with Odin dev-2026-12. Both native
-builds ran 33 tests including injected allocation failures. The loopback
+builds ran 34 tests including injected allocation failures. The loopback
 example returned HTTP 200 and the two serial mutations returned 2 and 3.
 The Lean audit verified 22 theorems and the compiled oracle agreed on
 740 cases. TLC explored 23,794 distinct states (depth 10, queue empty).
@@ -80,7 +80,12 @@ Counting rules were read from the source, not assumed:
 - Production dispatch passes cost 0, so the dispatch-budget branch of the
   lifecycle is only reachable through replay traces.
 
-## Transport limitation
+## Early refusal and close
 
-Large unread tails on early HTTP errors may cause a TCP reset at close.
-The small loopback rejection fixtures do not establish delivery in that case.
+A loopback regression sends a 24 KiB request body and a separate oversized
+header. Before the fix, both responses could terminate after the headers with
+a reset. The test checks the complete JSON body, 413 or 400 status, graceful
+EOF, and zero resolver calls. After sending its response the server shuts down
+the write side and discards queued bytes without waiting, up to 32 reads of
+8 KiB. Response delivery to peers that continue sending beyond that bound
+is not guaranteed.

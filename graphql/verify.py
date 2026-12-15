@@ -176,7 +176,11 @@ def quint_checks():
     if not ok:
         return
     check("quint-random-invariant", [q, "run", SPEC, "--backend=rust", "--main=admission", "--invariant=safe", "--max-samples=2000", "--max-steps=12", "--seed=" + SEED])
-    check("quint-verify-tlc", [q, "verify", SPEC, "--main=admission", "--backend=tlc", "--invariant=safe", "--max-steps=12"])
+    # Quint emits _apalache-out relative to its working directory.
+    check("quint-verify-tlc", [
+        q, "verify", os.path.abspath(SPEC), "--main=admission", "--backend=tlc",
+        "--invariant=safe", "--max-steps=12",
+    ], cwd=RAVEN)
     # Witness invariants are violated by traces of each scenario: exit 1 is expected.
     for scenario, inv in WITNESSES:
         out = os.path.join(TRACES, scenario + ".itf.json")

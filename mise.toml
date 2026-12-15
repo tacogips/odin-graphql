@@ -27,3 +27,31 @@ run = [
   ".raven/raven self-link .raven",
 ]
 
+[tasks."verify:graphql"]
+description = "Audit Lean exports and check GraphQL admission with TLC and Odin replay"
+run = "python -Bu graphql/verify.py"
+
+[tasks."test:graphql"]
+description = "Exercise the public API, allocation failures and loopback HTTP server"
+run = '''
+set -eu
+mkdir -p .raven
+d=$(mktemp -d .raven/consumer.XXXXXXXX)
+for opt in none speed; do
+  odin test graphql/tests -vet -o:"$opt" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/tests-$opt"
+done
+odin build graphql/cmd/example -vet -out:"$d/example"
+"$d/example"
+'''
+
+[tasks."verify:packages"]
+run = """
+set -eu
+deps=.agents/skills/odin-package-design/scripts/deps.py
+python -B "$deps" graphql --forbid graphql/transport --forbid graphql/tests --forbid graphql/replay --forbid graphql/verify_lean --forbid vendor/raven
+python -B "$deps" graphql/transport --require graphql --forbid graphql/tests --forbid graphql/replay --forbid graphql/verify_lean --forbid vendor/raven
+python -B "$deps" graphql/cmd/example --require graphql --require graphql/transport --forbid vendor/raven
+"""
+
+[tasks.test]
+depends = ["verify:packages", "verify:graphql", "test:graphql"]

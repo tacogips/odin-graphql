@@ -6,4 +6,11 @@ supply schemas, authorization and resolvers. Noko-specific operations and storag
 belong in the host. The server is under development.
 
 Initialize verification tools with `git submodule update --init --recursive`.
-Run the compiler and proof checks with `mise run test` once implemented.
+Run `mise run test` for the native tests, Lean comparison, Quint simulation,
+TLC model check and replay. Run `mise run test:graphql` for the runtime suite
+and a [loopback example](graphql/cmd/example/main.odin).
+
+Import `graphql` for in-process execution and `graphql/transport` for the
+single-request IPv4 loopback server. The host supplies identity and authorization.
+See [design](graphql/design.md) for the supported GraphQL subset and
+[tests](graphql/tests.md) for coverage and limitations.

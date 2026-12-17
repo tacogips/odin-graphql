@@ -28,6 +28,7 @@ linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
 [tasks."build:raven"]
+depends = ["builds:prepare"]
 run = [
   "mkdir -p .raven",
   "odin build vendor/raven/cli -out:.raven/raven",
@@ -39,6 +40,7 @@ description = "Audit Lean exports and check GraphQL admission with TLC and Odin 
 run = "python -Bu graphql/verify.py"
 
 [tasks."test:graphql"]
+depends = ["builds:prepare"]
 description = "Exercise the public API, allocation failures and loopback HTTP server"
 run = '''
 set -eu
@@ -52,6 +54,7 @@ odin build graphql/cmd/example -vet -out:"$d/example"
 '''
 
 [tasks."verify:packages"]
+depends = ["builds:prepare"]
 run = """
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
@@ -62,3 +65,9 @@ python -B "$deps" graphql/cmd/example --require graphql --require graphql/transp
 
 [tasks.test]
 depends = ["verify:packages", "verify:graphql", "test:graphql"]
+
+[tasks."builds:prepare"]
+run = "python -B vendor/raven/cli/build_paths.py --project ."
+
+[tasks."builds:migrate"]
+run = "python -B vendor/raven/cli/build_paths.py --project . --migrate"

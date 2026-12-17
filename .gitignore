@@ -1,7 +1,7 @@
-.raven/
+/.raven
 .mise/
 mise.local.toml
-_apalache-out/
+/_apalache-out
 __pycache__/
 *.dSYM/
 *.o

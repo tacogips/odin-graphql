@@ -7,3 +7,5 @@ __pycache__/
 *.o
 *.olean
 .riela/sessions/
+
+/ODIN-HANDOFF-*.md

@@ -147,11 +147,16 @@ rejected_response :: proc(code: Error_Code, limit: Limit_Kind, with_null_data: b
 	out_put(&o, with_null_data ? "{\"data\":null,\"errors\":[" : "{\"errors\":[")
 	error_json(&o, code, limit, nil)
 	out_put(&o, "]}")
+	if o.oom || o.over {
+		delete(o.data)
+		return {}
+	}
 	return Response{body = o.data[:], outcome = with_null_data ? .Failed : .Rejected, code = code, limit = limit}
 }
 
 // Builds a fixed errors-only response (transport-level failures). The body is
 // owned by the caller; release it with destroy_response using `allocator`.
+// A zero response with nil body signals allocation failure.
 error_response :: proc(code: Error_Code, limit := Limit_Kind.None, allocator := context.allocator) -> Response {
 	context.allocator = allocator
 	return rejected_response(code, limit, false)
@@ -430,6 +435,7 @@ record_error :: proc(e: ^Exec, code: Error_Code) {
 	if sized.over {
 		e.o.over = true
 		fail(e.c, .Resource_Limit, .Response_Bytes)
+		return
 	}
 	if len(e.errs) == 0 {
 		e.err_bytes = ERRORS_WRAPPER_BYTES
@@ -595,6 +601,7 @@ complete :: proc(e: ^Exec, v: Value, t: Type_Ref, node: ^Pnode) -> Res {
 	if v.kind == .Absent || v.kind == .Null {
 		if nn {
 			record_error(e, .Internal)
+			if failed(e.c) {return .Terminal}
 			return .Bubble
 		}
 		return leaf_res(e, out_put(&e.o, "null"))
@@ -603,6 +610,7 @@ complete :: proc(e: ^Exec, v: Value, t: Type_Ref, node: ^Pnode) -> Res {
 	if len(inner.wrap) > 0 {
 		if v.kind != .List {
 			record_error(e, .Internal)
+			if failed(e.c) {return .Terminal}
 			bad = true
 		} else {
 			elem := Type_Ref{inner.name, inner.wrap[1:]}
@@ -632,6 +640,7 @@ complete :: proc(e: ^Exec, v: Value, t: Type_Ref, node: ^Pnode) -> Res {
 	} else if node.named_kind == .Object {
 		if v.kind != .Object {
 			record_error(e, .Internal)
+			if failed(e.c) {return .Terminal}
 			bad = true
 		} else {
 			if !ex_byte(e, '{') {
@@ -674,6 +683,7 @@ complete :: proc(e: ^Exec, v: Value, t: Type_Ref, node: ^Pnode) -> Res {
 		}
 		if r == .Bubble {
 			record_error(e, .Internal)
+			if failed(e.c) {return .Terminal}
 			bad = true
 		}
 	}
@@ -701,9 +711,12 @@ exec_root :: proc(e: ^Exec, node: ^Pnode, kind: Op_Kind, first: bool) -> Res {
 		append(&e.path, Path_Seg{key = node.key})
 		if e.c.arena.oom {return .Terminal}
 		record_error(e, .Resolver)
+		if failed(e.c) {return .Terminal}
 		pop(&e.path)
 		return .Bubble
 	}
+	e.o.provisional = rerr == .None && is_nn(node.ftype)
+	defer e.o.provisional = false
 	if !first && !ex_byte(e, ',') {
 		return .Terminal
 	}
@@ -715,6 +728,7 @@ exec_root :: proc(e: ^Exec, node: ^Pnode, kind: Op_Kind, first: bool) -> Res {
 	defer pop(&e.path)
 	if rerr != .None {
 		record_error(e, .Resolver)
+		if failed(e.c) {return .Terminal}
 		if is_nn(node.ftype) {
 			return .Bubble
 		}
@@ -746,6 +760,10 @@ execute_plan :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, op: Planned_Op, l
 			data_null = true
 		}
 		if c.arena.oom {return {}}
+		if !data_null && r != .Terminal && e.o.over {
+			fail(c, .Resource_Limit, .Response_Bytes)
+			r = .Terminal
+		}
 		// Errors recorded by this root tighten the data limit; the root's final
 		// bytes and the closing brace must still fit before another resolver
 		// may start.

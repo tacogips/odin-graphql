@@ -463,31 +463,41 @@ Out :: struct {
 	data:  [dynamic]byte,
 	limit: int,
 	over:  bool, // response_bytes would be exceeded
+	provisional: bool,
+	oom: bool,
 }
 
 @(private)
 out_put :: proc(o: ^Out, s: string) -> bool {
+	if o.oom {return false}
 	if o.over {
-		return false
+		return o.provisional
 	}
 	if o.limit < 0 || !budget_can_charge(u64(o.limit), u64(len(o.data)), u64(len(s))) {
 		o.over = true
+		return o.provisional
+	}
+	if _, err := append(&o.data, s); err != nil {
+		o.oom = true
 		return false
 	}
-	append(&o.data, s)
 	return true
 }
 
 @(private)
 out_byte :: proc(o: ^Out, b: byte) -> bool {
+	if o.oom {return false}
 	if o.over {
-		return false
+		return o.provisional
 	}
 	if o.limit < 0 || !budget_can_charge(u64(o.limit), u64(len(o.data)), 1) {
 		o.over = true
+		return o.provisional
+	}
+	if _, err := append(&o.data, b); err != nil {
+		o.oom = true
 		return false
 	}
-	append(&o.data, b)
 	return true
 }
 
@@ -497,6 +507,7 @@ out_string :: proc(o: ^Out, s: string) -> bool {
 	if !out_byte(o, '"') {
 		return false
 	}
+	if o.over {return o.provisional}
 	run := 0
 	for i in 0 ..< len(s) {
 		ch := s[i]
@@ -506,6 +517,7 @@ out_string :: proc(o: ^Out, s: string) -> bool {
 		if !out_put(o, s[run:i]) {
 			return false
 		}
+		if o.over {return o.provisional}
 		run = i + 1
 		ok: bool
 		switch ch {
@@ -521,6 +533,7 @@ out_string :: proc(o: ^Out, s: string) -> bool {
 		if !ok {
 			return false
 		}
+		if o.over {return o.provisional}
 	}
 	if !out_put(o, s[run:]) {
 		return false

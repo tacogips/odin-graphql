@@ -39,6 +39,66 @@ duplicate_literal_keys_are_rejected :: proc(t: ^testing.T) {
 	expect_calls(t, &f, 1)
 }
 
+@(test)
+nonnull_nested_pressure :: proc(t: ^testing.T) {
+	f: Fixture
+	f.host = host_make()
+	defer host_destroy(&f.host)
+	roots := [3]gql.Root{{name = "next", result = gql.ty("Int"), resolve = resolve}, {name = "rows", result = gql.ty_nn_list_nn_items("Row"), resolve = resolve}, {name = "item", result = gql.ty_nn("Item"), resolve = resolve}}
+	schema := make_schema(false)
+	schema.queries = roots[:]
+	err: gql.Config_Error
+	f.server, err = gql.mount(schema, authorize, &f.host, gql.default_limits())
+	testing.expect_value(t, err, gql.Config_Error.None)
+	alias := strings.repeat("a", 496, context.temp_allocator)
+	query := strings.concatenate({`{"query":"{ `, alias, `: next b: rows { count: n } z: item { id } }"}`}, context.temp_allocator)
+	got, resp := run(t, &f, query, small_response())
+	testing.expect_value(t, got, `{"data":null,"errors":[{"message":"Internal error","path":["b",1,"count"],"extensions":{"code":"INTERNAL"}}]}`)
+	testing.expect_value(t, resp.code, gql.Error_Code.Internal)
+	testing.expect_value(t, resp.outcome, gql.Outcome.Failed)
+	testing.expect_value(t, resp.limit, gql.Limit_Kind.None)
+	expect_calls(t, &f, 2)
+	testing.expect_value(t, f.host.calls[0], "Query:next")
+	testing.expect_value(t, f.host.calls[1], "Query:rows")
+	host_reset(&f.host)
+	long_key := strings.repeat("k", 512, context.temp_allocator)
+	query = strings.concatenate({`{"query":"{ b: rows { `, long_key, `: n } z: item { id } }"}`}, context.temp_allocator)
+	got, resp = run(t, &f, query, small_response())
+	testing.expect_value(t, got, null_data("RESOURCE_LIMIT", "response_bytes"))
+	testing.expect_value(t, resp.outcome, gql.Outcome.Failed)
+	testing.expect_value(t, resp.code, gql.Error_Code.Resource_Limit)
+	testing.expect_value(t, resp.limit, gql.Limit_Kind.Response_Bytes)
+	expect_calls(t, &f, 1)
+	testing.expect_value(t, f.host.calls[0], "Query:rows")
+	host_reset(&f.host)
+	query = strings.concatenate({`{"query":"{ `, alias, `: next b: rows { count: n } z: item { id } }"}`}, context.temp_allocator)
+	limits := small_response()
+	limits.projected_nodes = 2
+	got, resp = run(t, &f, query, limits)
+	testing.expect_value(t, got, null_data("RESOURCE_LIMIT", "projected_nodes"))
+	testing.expect_value(t, resp.limit, gql.Limit_Kind.Projected_Nodes)
+	expect_calls(t, &f, 2)
+	testing.expect_value(t, f.host.calls[0], "Query:next")
+	testing.expect_value(t, f.host.calls[1], "Query:rows")
+	host_reset(&f.host)
+	query = strings.concatenate({`{"query":"{ `, alias, `: next b: item { id } z: rows { n } }"}`}, context.temp_allocator)
+	got, resp = run(t, &f, query, small_response())
+	testing.expect_value(t, got, null_data("RESOURCE_LIMIT", "response_bytes"))
+	testing.expect_value(t, resp.outcome, gql.Outcome.Failed)
+	testing.expect_value(t, resp.code, gql.Error_Code.Resource_Limit)
+	testing.expect_value(t, resp.limit, gql.Limit_Kind.Response_Bytes)
+	expect_calls(t, &f, 2)
+	testing.expect_value(t, f.host.calls[0], "Query:next")
+	testing.expect_value(t, f.host.calls[1], "Query:item")
+	host_reset(&f.host)
+	alias = strings.repeat("a", 470, context.temp_allocator)
+	query = strings.concatenate({`{"query":"{ `, alias, `: next b: item { id } }"}`}, context.temp_allocator)
+	got, resp = run(t, &f, query, small_response())
+	testing.expect_value(t, got, strings.concatenate({`{"data":{"`, alias, `":-1,"b":{"id":"7"}}}`}, context.temp_allocator))
+	testing.expect_value(t, resp.code, gql.Error_Code.None)
+	expect_calls(t, &f, 2)
+}
+
 // ---------------------------------------------------------------------------
 // F4: a reused variable is borrowed, not copied per use
 // ---------------------------------------------------------------------------
@@ -524,5 +584,68 @@ transport_cases_a_b_c_over_tcp :: proc(t: ^testing.T) {
 		testing.expectf(t, body == c.want, "case %d: body %s", i, body)
 		direct, _ := run(t, &f, c.body)
 		testing.expectf(t, direct == body, "case %d: transport differs from execute_json: %s", i, direct)
+	}
+}
+
+@(test)
+nonnull_completion_under_prefix_pressure :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_init(t, &f) {return}
+	defer host_destroy(&f.host)
+	alias := strings.repeat("a", 496, context.temp_allocator)
+	query := strings.concatenate({`{"query":"{ `, alias, `: next }"}`}, context.temp_allocator)
+	got, resp := run(t, &f, query, small_response())
+	testing.expect_value(t, got, strings.concatenate({`{"data":{"`, alias, `":-1}}`}, context.temp_allocator))
+	testing.expect_value(t, len(got), 512)
+	expect_calls(t, &f, 1)
+	host_reset(&f.host)
+	query = strings.concatenate({`{"query":"{ `, alias, `: next badNN z: item { id } }"}`}, context.temp_allocator)
+	got, resp = run(t, &f, query, small_response())
+	testing.expect_value(t, got, `{"data":null,"errors":[{"message":"Internal error","path":["badNN"],"extensions":{"code":"INTERNAL"}}]}`)
+	testing.expect_value(t, resp.outcome, gql.Outcome.Failed)
+	testing.expect_value(t, resp.code, gql.Error_Code.Internal)
+	testing.expect_value(t, resp.limit, gql.Limit_Kind.None)
+	expect_calls(t, &f, 2)
+	testing.expect_value(t, f.host.calls[0], "Query:next")
+	testing.expect_value(t, f.host.calls[1], "Query:badNN")
+}
+
+@(test)
+error_response_allocation_failure_sweep :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&track)
+	codes := [2]gql.Error_Code{.Bad_Request, .Resource_Limit}
+	for code in codes {
+		limit := code == .Resource_Limit ? gql.Limit_Kind.Body_Bytes : .None
+		failures := 0
+		succeeded := false
+		for n in 0 ..< 100 {
+			fa := Fail_Alloc{backing = mem.tracking_allocator(&track), left = n}
+			a := mem.Allocator{procedure = fail_alloc_proc, data = &fa}
+			resp := gql.error_response(code, limit, a)
+			if fa.failed {
+				failures += 1
+				testing.expect(t, resp.body == nil)
+				testing.expect_value(t, resp.code, gql.Error_Code.None)
+				testing.expect_value(t, resp.limit, gql.Limit_Kind.None)
+				testing.expect_value(t, resp.outcome, gql.Outcome(0))
+			} else {
+				succeeded = true
+				want := code == .Resource_Limit ? rejected("RESOURCE_LIMIT", "body_bytes") : rejected("BAD_REQUEST")
+				testing.expect_value(t, string(resp.body), want)
+				testing.expect_value(t, resp.code, code)
+				testing.expect_value(t, resp.limit, limit)
+				testing.expect_value(t, resp.outcome, gql.Outcome.Rejected)
+				gql.destroy_response(&resp, a)
+				testing.expect(t, resp.body == nil)
+			}
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			if !fa.failed {break}
+		}
+		testing.expect(t, failures > 1)
+		testing.expect(t, succeeded)
 	}
 }

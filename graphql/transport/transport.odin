@@ -21,6 +21,10 @@ Header :: struct {
 // before the body is read. `headers` and `arena` are borrowed for the call.
 Identify_Proc :: #type proc(ctx: rawptr, headers: []Header, arena: mem.Allocator) -> (principal: rawptr, ok: bool)
 
+// The callback borrows its arguments for the synchronous call. Any returned body
+// transfers ownership to the transport using allocator, including on error.
+Execute_Proc :: #type proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error)
+
 Serve_Error :: enum u8 {
 	None,
 	Invalid_Limits,
@@ -333,13 +337,31 @@ serve_one :: proc(
 	defer finish_connection(client)
 	net.set_option(client, .Receive_Timeout, IO_TIMEOUT)
 	net.set_option(client, .Send_Timeout, IO_TIMEOUT)
-	return serve_connection(client, server, identify, identify_ctx, limits, allocator)
+	return serve_connection(client, server, nil, nil, identify, identify_ctx, limits, allocator)
+}
+
+// Serves one request using a borrowed, synchronous executor and context.
+serve_one_with_executor :: proc(
+ listener: net.TCP_Socket, execute: Execute_Proc, execute_ctx: rawptr,
+ identify: Identify_Proc, identify_ctx: rawptr, limits: gql.Limits,
+ allocator := context.allocator,
+) -> (status: int, err: Serve_Error) {
+ if execute == nil || identify == nil {return 0, .Invalid_Config}
+ if gql.validate_limits(limits) != .None {return 0, .Invalid_Limits}
+ client, _, aerr := net.accept_tcp(listener)
+ if aerr != nil {return 0, .Accept_Failed}
+ defer finish_connection(client)
+ net.set_option(client, .Receive_Timeout, IO_TIMEOUT)
+ net.set_option(client, .Send_Timeout, IO_TIMEOUT)
+ return serve_connection(client, nil, execute, execute_ctx, identify, identify_ctx, limits, allocator)
 }
 
 @(private)
 serve_connection :: proc(
 	client: net.TCP_Socket,
 	server: ^gql.Server,
+	execute: Execute_Proc,
+	execute_ctx: rawptr,
 	identify: Identify_Proc,
 	identify_ctx: rawptr,
 	limits: gql.Limits,
@@ -368,6 +390,11 @@ serve_connection :: proc(
 	for end < 0 {
 		if filled == len(buf) {
 			return reply(client, bad_request(), allocator)
+		}
+		when RECV_OBSERVER_ENABLED {
+			if filled > 0 && recv_observer != nil {
+				recv_observer(.Header, filled, len(buf))
+			}
 		}
 		n, rerr := net.recv_tcp(client, buf[filled:])
 		if rerr != nil || n <= 0 {
@@ -411,6 +438,7 @@ serve_connection :: proc(
 	}
 	// 7. Exact Content-Length bytes; surplus (pipelined) bytes are ignored.
 	want := int(head.content_length)
+	if execute != nil && want == 0 {return reply(client, bad_request(), allocator)}
 	body, merr := make([]byte, want, allocator)
 	if merr != nil {
 		reject_response(client, Reject{status = 500, code = .Internal})
@@ -420,6 +448,11 @@ serve_connection :: proc(
 	got := min(len(leftover), want)
 	copy(body, leftover[:got])
 	for got < want {
+		when RECV_OBSERVER_ENABLED {
+			if recv_observer != nil {
+				recv_observer(.Body, got, want)
+			}
+		}
 		n, rerr := net.recv_tcp(client, body[got:])
 		if rerr != nil || n <= 0 {
 			return reply(client, bad_request(), allocator)
@@ -427,7 +460,14 @@ serve_connection :: proc(
 		got += n
 	}
 	// 8. Execute and map the outcome.
-	resp, xerr := gql.execute_json(server, principal, body, limits, allocator)
+	resp: gql.Response
+	xerr: gql.Exec_Error
+	if execute != nil {
+		resp, xerr = execute(execute_ctx, principal, body, limits, allocator)
+	} else {
+		resp, xerr = gql.execute_json(server, principal, body, limits, allocator)
+	}
+	defer gql.destroy_response(&resp, allocator)
 	if xerr != .None {
 		reject_response(client, Reject{status = 500, code = .Internal})
 		if xerr == .Out_Of_Memory {
@@ -435,7 +475,10 @@ serve_connection :: proc(
 		}
 		return 500, Serve_Error.Invalid_Limits
 	}
-	defer gql.destroy_response(&resp, allocator)
+	if len(resp.body) > limits.response_bytes {
+		reject_response(client, Reject{status = 500, code = .Internal})
+		return 500, .None
+	}
 	st := 200
 	switch {
 	case resp.code == .Bad_Request && resp.outcome == .Rejected: st = 400

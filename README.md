@@ -14,3 +14,10 @@ Import `graphql` for in-process execution and `graphql/transport` for the
 single-request IPv4 loopback server. The host supplies identity and authorization.
 See [design](graphql/design.md) for the supported GraphQL subset and
 [tests](graphql/tests.md) for coverage and limitations.
+
+For custom execution, `transport.serve_one_with_executor` accepts a borrowed
+context and synchronous executor. Identity is checked before the request body is
+read; the executor receives the authenticated principal, exact body, limits and
+caller allocator. Returned response bodies transfer ownership to the transport.
+Use `execute_single_json` in the callback when strict single-operation execution
+is required.

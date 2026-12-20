@@ -241,6 +241,74 @@ def single_policy_checks():
     record("single-restored-evidence", restored, exe, 0 if restored else 1, log)
 
 
+# ---------------------------------------------------------------- HTTP dispatch replay
+HTTP_SPEC = "graphql/specs/http_dispatch.qnt"
+HTTP_WITNESSES = {
+    "pending_preflight": 'phase == "preflight"',
+    "denial": 'op == "identity" and input == "deny"',
+    "missing_body": 'op == "body" and input == "missing"',
+    "truncated_body": 'op == "body" and input == "truncated"',
+    "preflight_rejection": 'op == "preflight" and input == "bad"',
+    "admission": 'phase == "admitted"',
+    "callback_rejection": 'op == "finish" and input == "rejection"',
+    "error": 'op == "finish" and input == "error"',
+    "success": 'op == "finish" and input == "success"',
+}
+
+
+def http_dispatch_replay_checks():
+    # A fresh directory prevents stale output from turning a failed Quint run
+    # into an apparent witness. Quint owns its generated ITF files here.
+    dispatch_dir = tempfile.mkdtemp(prefix="http-dispatch-", dir=scratch)
+    spec = os.path.join(dispatch_dir, "http_dispatch.qnt")
+    with open(HTTP_SPEC) as f:
+        source = f.read()
+    end = source.rfind("}")
+    if end < 0:
+        record("http-dispatch-witness-spec", False, HTTP_SPEC, 1, "")
+        return
+    invariants = "".join("  val w_%s = not (%s)\n" % item for item in HTTP_WITNESSES.items())
+    with open(spec, "w") as f:
+        f.write(source[:end] + invariants + source[end:])
+    paths = {}
+    for witness in HTTP_WITNESSES:
+        path = os.path.join(dispatch_dir, witness + ".itf.json")
+        ok, _, log = check("http-dispatch-witness-" + witness, [
+            tool("quint"), "run", spec, "--backend=rust", "--main=http_dispatch",
+            "--invariant=w_" + witness, "--max-samples=50000", "--max-steps=8",
+            "--seed=" + SEED, "--out-itf=" + path,
+        ], expect=(1,), cwd=dispatch_dir)
+        present = ok and os.path.isfile(path)
+        record("http-dispatch-witness-written-" + witness, present, path, 0 if present else 1, log)
+        if present:
+            paths[witness] = path
+    exe = os.path.join(BIN, "http_dispatch_replay")
+    built, _, _ = check("http-dispatch-replay-build", [tool("odin"), "build", "graphql/replay/http_dispatch", "-define:GRAPHQL_TRANSPORT_RECV_OBSERVER=true", "-out:" + exe])
+    if not built or len(paths) != len(HTTP_WITNESSES):
+        record("http-dispatch-replay-prerequisites", False, exe, 1, "")
+        return
+    # Run each independently so every witness must be accepted by the consumer.
+    for witness, path in paths.items():
+        check("http-dispatch-replay-" + witness, [exe, path])
+    for witness, count in (("denial", 0), ("success", 1)):
+        path = paths[witness]
+        prior, _, _ = check("http-dispatch-control-%d-prior" % count, [exe, path])
+        doc = load(path)
+        state = doc["states"][-1]
+        actual = get_int(state["calls"])
+        if actual != count:
+            record("http-dispatch-control-%d-source-count" % count, False, path, 1, "")
+            continue
+        state["calls"] = put_int(state["calls"], count + 1)
+        altered = os.path.join(dispatch_dir, "dispatch-count-%d-to-%d.itf.json" % (count, count + 1))
+        save(altered, doc)
+        failed, out, log = check("http-dispatch-control-%d-altered" % count, [exe, altered], expect=(1,))
+        diagnostic = prior and failed and "DISPATCH_COUNT_MISMATCH" in out
+        record("http-dispatch-control-%d-diagnostic" % count, diagnostic, exe, 0 if diagnostic else 1, log)
+        restored, _, log = check("http-dispatch-control-%d-restored" % count, [exe, path])
+        record("http-dispatch-control-%d-pristine" % count, prior and restored, exe, 0 if prior and restored else 1, log)
+
+
 # ---------------------------------------------------------------- replay
 def as_int(v):
     return {"#bigint": str(v)} if isinstance(v, dict) else v
@@ -331,6 +399,11 @@ def replay_checks():
 
 def main():
     try:
+        check("http-dispatch-proof", [tool("lean"), "-DwarningAsError=true", "graphql/proofs/HttpDispatch.lean"])
+        check("http-dispatch-tests", [tool("quint"), "test", "graphql/specs/http_dispatch.qnt", "--main=http_dispatch"])
+        # Six transitions reach dispatch, callback completion, and terminal stuttering.
+        check("http-dispatch-invariant", [tool("quint"), "run", "graphql/specs/http_dispatch.qnt", "--backend=rust", "--main=http_dispatch", "--invariant=safe", "--max-samples=2000", "--max-steps=6", "--seed=" + SEED])
+        http_dispatch_replay_checks()
         lean_checks()
         quint_checks()
         replay_checks()

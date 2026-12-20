@@ -40,12 +40,13 @@ description = "Audit Lean exports and check GraphQL admission with TLC and Odin 
 run = "python -Bu graphql/verify.py"
 
 [tasks."test:graphql"]
-depends = ["builds:prepare"]
+depends = ["builds:prepare", "build:raven"]
 description = "Exercise the public API, allocation failures and loopback HTTP server"
+shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 mkdir -p .raven
-d=$(mktemp -d .raven/consumer.XXXXXXXX)
+d="$RAVEN_RUN_DIR"
 for opt in none speed; do
   odin test graphql/tests -vet -o:"$opt" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/tests-$opt"
 done

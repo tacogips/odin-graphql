@@ -36,6 +36,9 @@ Bound :: struct {
 Planned_Op :: struct {
 	kind: Op_Kind,
 	root: ^Pnode, // fake root: children are the root fields
+	root_occurrences: int,
+	included_roots: int,
+	has_alias: bool,
 }
 
 @(private)
@@ -46,6 +49,9 @@ Walk :: struct {
 	kind: Op_Kind,
 	vars: []Bound,
 	seq:  int,
+	root_occurrences: int,
+	included_roots: int,
+	has_alias: bool,
 }
 
 @(private)
@@ -419,6 +425,11 @@ walk_sels :: proc(w: ^Walk, sels: []Ast_Sel, parent_type: string, parent: ^Pnode
 			if !dok {
 				return false
 			}
+			w.has_alias = w.has_alias || s.has_alias
+			if is_root {
+				w.root_occurrences += 1
+				if included && inc {w.included_roots += 1}
+			}
 			key := s.has_alias ? s.alias : s.name
 			node_field: string
 			ftype: Type_Ref
@@ -584,7 +595,7 @@ plan_op :: proc(c: ^Ctx, srv: ^Server, doc: ^Ast_Doc, op: ^Ast_Op, supplied: Val
 	// Roots in plan order: included roots by first included occurrence, then
 	// roots that are only reachable through skipped branches.
 	sort_children(root)
-	return Planned_Op{op.kind, root}, !failed(c)
+	return Planned_Op{kind = op.kind, root = root, root_occurrences = w.root_occurrences, included_roots = w.included_roots, has_alias = w.has_alias}, !failed(c)
 }
 
 // Stable order: included children by first_seq, then never-included children

@@ -38,6 +38,8 @@ WITNESSES = [
     ("ordered_multi", "w_ordered_multi"),
     ("output_abort", "w_output_abort"),
 ]
+SINGLE_SPEC = "graphql/specs/single_policy.qnt"
+SINGLE_WITNESSES = ("positive", "duplicate", "skipped_alias", "late_invalid")
 SEED = "0x6b0e1"
 
 results = []  # (name, ok, command, exit, log)
@@ -200,6 +202,45 @@ def quint_checks():
     check("trace-random", [q, "run", SPEC, "--backend=rust", "--main=admission", "--max-samples=100", "--n-traces=100", "--max-steps=12", "--seed=" + SEED, "--out-itf=" + rand])
 
 
+# ---------------------------------------------------------------- single policy
+def single_policy_checks():
+    q = tool("quint")
+    ok, _, _ = check("single-typecheck", [q, "typecheck", SINGLE_SPEC])
+    if not ok:
+        return
+    check("single-tests", [q, "test", SINGLE_SPEC, "--main=single_policy"])
+    check("single-invariant", [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=safe", "--max-samples=2000", "--max-steps=5", "--seed=" + SEED])
+    paths = []
+    single_traces = tempfile.mkdtemp(prefix="single-", dir=TRACES)
+    for witness in SINGLE_WITNESSES:
+        path = os.path.join(single_traces, witness + ".itf.json")
+        ok, _, log = check("single-trace-" + witness, [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=w_" + witness, "--max-samples=50000", "--max-steps=5", "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
+        exists = ok and os.path.isfile(path)
+        record("single-witness-" + witness, exists, path, 0 if exists else 1, log)
+        paths.append(path)
+    exe = os.path.join(BIN, "single_replay")
+    built, _, _ = check("single-replay-build", [tool("odin"), "build", "graphql/replay/single", "-out:" + exe])
+    if not built or not all(os.path.isfile(p) for p in paths):
+        record("single-replay-prerequisites", False, exe, 1, "")
+        return
+    ok, out, log = check("single-replay-original", [exe] + paths)
+    # Require explicit per-case evidence, not merely an executable's exit status.
+    for witness in SINGLE_WITNESSES:
+        seen = ok and ("PASS " + witness) in out
+        record("single-replay-" + witness, seen, exe, 0 if seen else 1, log)
+    doc = load(paths[0])
+    state = doc["states"][-1]
+    state["calls"] = put_int(state["calls"], get_int(state["calls"]) + 1)
+    altered = os.path.join(TAMPER, "single-expected-calls.itf.json")
+    save(altered, doc)
+    ok, out, log = check("single-tamper-calls", [exe, altered], expect=(1,))
+    diagnostic = ok and "CALL_COUNT_MISMATCH" in out
+    record("single-tamper-diagnostic", diagnostic, exe, 0 if diagnostic else 1, log)
+    ok, out, log = check("single-replay-restored", [exe, paths[0]])
+    restored = ok and "PASS positive" in out
+    record("single-restored-evidence", restored, exe, 0 if restored else 1, log)
+
+
 # ---------------------------------------------------------------- replay
 def as_int(v):
     return {"#bigint": str(v)} if isinstance(v, dict) else v
@@ -258,7 +299,7 @@ def replay_checks():
     check("lifecycle-unit-tests", [tool("odin"), "test", "graphql/replay", "-out:" + os.path.join(BIN, "lifecycle_test")])
     if not ok:
         return
-    traces = sorted(glob.glob(os.path.join(TRACES, "*.itf.json")))
+    traces = sorted(p for p in glob.glob(os.path.join(TRACES, "*.itf.json")) if not os.path.basename(p).startswith("single_"))
     if len(traces) != len(WITNESSES) + 100:
         record("replay-traces", False, "unexpected trace count in " + TRACES, 1, "")
         print("FAIL replay: unexpected trace count", len(traces))
@@ -293,6 +334,7 @@ def main():
         lean_checks()
         quint_checks()
         replay_checks()
+        single_policy_checks()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print("\n== summary ==")

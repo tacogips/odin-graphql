@@ -8,6 +8,39 @@
 
 set_option linter.unusedSimpArgs false
 
+/-- Total roots include skipped occurrences, before response-key merging. -/
+def policyAdmission (ordinary single : Bool) (total included : Nat) (hasAlias : Bool) : Bool :=
+  ordinary && (!single || (decide (total = 1) && decide (included = 1) && !hasAlias))
+
+theorem policyAdmission_iff (ordinary single : Bool) (total included : Nat) (hasAlias : Bool) :
+    policyAdmission ordinary single total included hasAlias = true ↔
+      ordinary = true ∧ (single = false ∨ (total = 1 ∧ included = 1 ∧ hasAlias = false)) := by
+  simp [policyAdmission, and_assoc]
+
+theorem generalPolicy (ordinary : Bool) (total included : Nat) (hasAlias : Bool) :
+    policyAdmission ordinary false total included hasAlias = ordinary := by
+  simp [policyAdmission]
+
+/-- Single mode retains ordinary admission and checks the pre-merge facts. -/
+theorem singlePolicy_iff (ordinary : Bool) (total included : Nat) (hasAlias : Bool) :
+    policyAdmission ordinary true total included hasAlias = true ↔
+      ordinary = true ∧ total = 1 ∧ included = 1 ∧ hasAlias = false := by
+  simp [policyAdmission, and_assoc]
+
+/-- Two expanded occurrences are denied even if one is skipped or they merge. -/
+theorem singlePolicy_two_roots (ordinary : Bool) (included : Nat) (hasAlias : Bool) :
+    policyAdmission ordinary true 2 included hasAlias = false := by
+  simp [policyAdmission]
+
+/-- Alias evidence covers every reachable field, independently of inclusion. -/
+theorem singlePolicy_alias (ordinary : Bool) (total included : Nat) :
+    policyAdmission ordinary true total included true = false := by
+  simp [policyAdmission]
+
+/-- An ordinarily admitted, included, unaliased single root is accepted. -/
+theorem singlePolicy_witness : policyAdmission true true 1 1 false = true := by
+  decide
+
 /-- Mathematical charge on naturals. -/
 def charge (L u c : Nat) : Option Nat :=
   if u + c ≤ L then some (u + c) else none

@@ -1,5 +1,7 @@
 package graphql
 
+import "core:mem"
+
 import "core:slice"
 import "core:strconv"
 import "core:unicode/utf8"
@@ -47,6 +49,18 @@ execute_json :: proc(
 	resp: Response,
 	err: Exec_Error,
 ) {
+	return execute_json_policy(server, principal, body, limits, allocator, false)
+}
+
+// Executes only an operation with one included root occurrence and no aliases,
+// including aliases in skipped selections and reachable fragments. Mutation
+// response size failures can occur after effects; bound or preflight output.
+execute_single_json :: proc(server: ^Server, principal: rawptr, body: []byte, limits: Limits, allocator := context.allocator) -> (Response, Exec_Error) {
+	return execute_json_policy(server, principal, body, limits, allocator, true)
+}
+
+@(private)
+execute_json_policy :: proc(server: ^Server, principal: rawptr, body: []byte, limits: Limits, allocator: mem.Allocator, single: bool) -> (Response, Exec_Error) {
 	if validate_limits(limits) != .None {
 		return {}, .Invalid_Limits
 	}
@@ -56,7 +70,7 @@ execute_json :: proc(
 	context.allocator = req_arena_allocator(&ra)
 	c: Ctx
 	ctx_init(&c, limits, &ra)
-	r := run_pipeline(&c, server, principal, string(body))
+	r := run_pipeline(&c, server, principal, string(body), single)
 	if ra.oom {
 		return {}, .Out_Of_Memory
 	}
@@ -163,7 +177,7 @@ error_response :: proc(code: Error_Code, limit := Limit_Kind.None, allocator := 
 }
 
 @(private)
-run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string) -> Response {
+run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string, single: bool) -> Response {
 	env, ok := decode_envelope(c, body)
 	if !ok {
 		return rejected_response(c.code, c.limit, false)
@@ -225,6 +239,10 @@ run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string) -> 
 				return rejected_response(c.code, c.limit, false)
 			}
 		}
+	}
+	if single && (planned[sel].root_occurrences != 1 || planned[sel].included_roots != 1 || planned[sel].has_alias) {
+		fail(c, .Validation)
+		return rejected_response(c.code, c.limit, false)
 	}
 	if !lifecycle_seal(&lc) {
 		fail(c, .Internal)

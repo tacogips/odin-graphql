@@ -170,9 +170,7 @@ prepare_request :: proc(path: string) -> bool {
  if body == "truncated" { request = REQUEST_TRUNCATED_BODY }
  if preflight == "bad" { request = REQUEST_BAD_LENGTH }
  if preflight == "large" { request = REQUEST_OVERSIZED }
- probe_zero_body = body == "missing"
- probe_truncated = body == "truncated"
- _, ok := observe_live_request(request, &recording)
+ _, ok := observe_live_request(request, &recording, body == "missing", body == "truncated")
  return ok
 }
 apply_init :: proc(state: ^State, action: Action) -> bool {
@@ -236,7 +234,7 @@ live_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Alloc
   observation.order[observation.order_len] = "identity"
   observation.order_len += 1
  }
- if observation.allow && probe_zero_body { capture_snapshot(observation, &observation.body) }
+ if observation.allow && probe.zero_body { capture_snapshot(observation, &observation.body) }
  return ctx, observation.allow
 }
 
@@ -245,7 +243,7 @@ live_execute :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, a
  capture_snapshot(observation, &observation.admitted)
  observation.calls += 1
  if string(body) != "{}" {
-  probe_failed = true
+  probe.failed = true
   return {}, .Out_Of_Memory
  }
  if observation.order_len < len(observation.order) {
@@ -265,15 +263,18 @@ live_execute :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, a
 }
 
 // The observer runs synchronously at receive boundaries on the accepted socket.
-probe_client: net.TCP_Socket
-probe_observation: ^Live_Observation
-probe_remainder: string
-probe_zero_body, probe_truncated, probe_failed, probe_header_released, probe_body_released, probe_eof_sent: bool
+Probe_State :: struct {
+ client: net.TCP_Socket,
+ observation: ^Live_Observation,
+ remainder: string,
+ zero_body, truncated, failed, header_released, body_released, eof_sent: bool,
+}
+probe: Probe_State
 
 send_fragment :: proc(fragment: string) -> bool {
  remaining := transmute([]byte)fragment
  for len(remaining) > 0 {
-  n, err := net.send_tcp(probe_client, remaining)
+  n, err := net.send_tcp(probe.client, remaining)
   if err != nil || n <= 0 { return false }
   remaining = remaining[n:]
  }
@@ -284,28 +285,28 @@ when transport.RECV_OBSERVER_ENABLED {
  receive_boundary :: proc(boundary: transport.Recv_Boundary, got, want: int) {
   switch boundary {
   case .Header:
-   if probe_header_released { return }
-   capture_snapshot(probe_observation, &probe_observation.preflight)
-   probe_header_released = true
-   if !send_fragment(probe_remainder) { probe_failed = true; _ = net.shutdown(probe_client, .Send) }
+   if probe.header_released { return }
+   capture_snapshot(probe.observation, &probe.observation.preflight)
+   probe.header_released = true
+   if !send_fragment(probe.remainder) { probe.failed = true; _ = net.shutdown(probe.client, .Send) }
   case .Body:
-   if want != PROBE_BODY_LEN || got > PROBE_BODY_FIRST_BYTES { probe_failed = true; _ = net.shutdown(probe_client, .Send); return }
-   if got == PROBE_BODY_FIRST_BYTES && !probe_body_released {
-    capture_snapshot(probe_observation, &probe_observation.body)
-    if probe_observation.calls != 0 { probe_failed = true }
-    probe_body_released = true
-    if probe_truncated {
-     if net.shutdown(probe_client, .Send) != nil { probe_failed = true } else { probe_eof_sent = true }
+   if want != PROBE_BODY_LEN || got > PROBE_BODY_FIRST_BYTES { probe.failed = true; _ = net.shutdown(probe.client, .Send); return }
+   if got == PROBE_BODY_FIRST_BYTES && !probe.body_released {
+    capture_snapshot(probe.observation, &probe.observation.body)
+    if probe.observation.calls != 0 { probe.failed = true }
+    probe.body_released = true
+    if probe.truncated {
+     if net.shutdown(probe.client, .Send) != nil { probe.failed = true } else { probe.eof_sent = true }
     } else if !send_fragment(PROBE_BODY_TAIL) {
-     probe_failed = true
-     _ = net.shutdown(probe_client, .Send)
+     probe.failed = true
+     _ = net.shutdown(probe.client, .Send)
     }
    }
   }
  }
 }
 
-observe_live_request :: proc(request: string, observation: ^Live_Observation) -> (int, bool) {
+observe_live_request :: proc(request: string, observation: ^Live_Observation, zero_body, truncated: bool) -> (int, bool) {
  when !transport.RECV_OBSERVER_ENABLED { return 0, false }
  listener, port, err := transport.listen(0)
  if err != nil { return 0, false }
@@ -321,14 +322,10 @@ observe_live_request :: proc(request: string, observation: ^Live_Observation) ->
   if request[i:i+4] == "\r\n\r\n" { split = i; break }
  }
  if split <= 0 { return 0, false }
- probe_client = client
- probe_observation = observation
- probe_remainder = request[split:]
- if len(probe_remainder) > len("\r\n\r\n") { probe_remainder = probe_remainder[:PROBE_HEADER_TAIL_LEN] }
- probe_failed = false
- probe_header_released = false
- probe_body_released = false
- probe_eof_sent = false
+ remainder := request[split:]
+ if len(remainder) > len("\r\n\r\n") { remainder = remainder[:PROBE_HEADER_TAIL_LEN] }
+ // One whole-struct assignment: no probe state survives from a previous case.
+ probe = Probe_State{client = client, observation = observation, remainder = remainder, zero_body = zero_body, truncated = truncated}
  when transport.RECV_OBSERVER_ENABLED {
   transport.recv_observer = receive_boundary
   defer transport.recv_observer = nil
@@ -336,11 +333,11 @@ observe_live_request :: proc(request: string, observation: ^Live_Observation) ->
  if !send_fragment(request[:split]) { return 0, false }
  served_status, serve_err := transport.serve_one_with_executor(listener, live_execute, observation, live_identify, observation, gql.default_limits())
  identity_admitted := observation.allow && observation.auth_calls > 0
- body_expected := identity_admitted && !probe_zero_body
- if probe_failed || !probe_header_released { return 0, false }
- if body_expected && !probe_body_released { return 0, false }
- if probe_truncated && identity_admitted {
-  truncation_observed := probe_eof_sent && served_status == 400 && observation.calls == 0
+ body_expected := identity_admitted && !probe.zero_body
+ if probe.failed || !probe.header_released { return 0, false }
+ if body_expected && !probe.body_released { return 0, false }
+ if probe.truncated && identity_admitted {
+  truncation_observed := probe.eof_sent && served_status == 400 && observation.calls == 0
   if !truncation_observed { return 0, false }
  }
  if serve_err != .None && serve_err != .Out_Of_Memory { return 0, false }

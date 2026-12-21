@@ -16,15 +16,35 @@ Executor_Observation :: struct {
  allocator: mem.Allocator,
 }
 
+Cleanup_Case :: struct {
+ name: string,
+ oversized: bool, // response one byte over the limit; otherwise a 2-byte body
+ exec_error: gql.Exec_Error,
+ status: int,
+ serve_error: transport.Serve_Error,
+ check_internal_reply: bool,
+}
+
+// Typed executor context: the case under test and the executor call count.
+Cleanup_Context :: struct {
+ current: ^Cleanup_Case,
+ calls: int,
+}
+
+cleanup_cases := [?]Cleanup_Case {
+ {"executor error with owned body", true, .Out_Of_Memory, 500, .Out_Of_Memory, false},
+ {"oversized owned body", true, .None, 500, .None, true},
+ {"valid owned body", false, .None, 200, .None, false},
+}
+
 owned_response_executor :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
- calls := cast(^int)ctx
- calls^ += 1
- size := limits.response_bytes + 1
- if calls^ == 3 {size = 2}
+ cc := cast(^Cleanup_Context)ctx
+ cc.calls += 1
+ size := 2
+ if cc.current.oversized {size = limits.response_bytes + 1}
  bytes, err := make([]byte, size, allocator)
  if err != nil {return {}, .Out_Of_Memory}
- if calls^ == 1 {return {body = bytes}, .Out_Of_Memory}
- return {body = bytes}, .None
+ return {body = bytes}, cc.current.exec_error
 }
 
 @(test)
@@ -36,20 +56,19 @@ transport_executor_owned_response_cleanup :: proc(t: ^testing.T) {
  mem.tracking_allocator_init(&track, context.allocator)
  defer mem.tracking_allocator_destroy(&track)
  allocator := mem.tracking_allocator(&track)
- calls := 0
- for i in 0..<3 {
+ cc: Cleanup_Context
+ for &c in cleanup_cases {
+  cc = {current = &c}
   client, err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = r.port})
   testing.expect(t, err == nil)
   if err != nil {return}
   net.send_tcp(client, transmute([]byte)post("abc"))
-  status, serve_err := transport.serve_one_with_executor(r.listener, owned_response_executor, &calls, identify, &r.identity, gql.default_limits(), allocator)
-  testing.expect_value(t, status, 200 if i == 2 else 500)
-  if i == 2 {testing.expect_value(t, serve_err, transport.Serve_Error.None)}
-  if i == 0 {testing.expect_value(t, serve_err, transport.Serve_Error.Out_Of_Memory)}
-  if i == 1 {testing.expect_value(t, serve_err, transport.Serve_Error.None)}
-  testing.expect_value(t, calls, i + 1)
-  testing.expect_value(t, len(track.allocation_map), 0)
-  if i == 1 {
+  status, serve_err := transport.serve_one_with_executor(r.listener, owned_response_executor, &cc, identify, &r.identity, gql.default_limits(), allocator)
+  testing.expectf(t, status == c.status, "%s: status %d want %d", c.name, status, c.status)
+  testing.expectf(t, serve_err == c.serve_error, "%s: serve error %v", c.name, serve_err)
+  testing.expectf(t, cc.calls == 1, "%s: executor calls %d", c.name, cc.calls)
+  testing.expectf(t, len(track.allocation_map) == 0, "%s: leaked allocations", c.name)
+  if c.check_internal_reply {
    reply := make([dynamic]byte, context.temp_allocator)
    chunk: [2048]byte
    for {

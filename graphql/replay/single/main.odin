@@ -94,9 +94,7 @@ compare :: proc(s: ^State, r: Row, diffs: ^[dynamic]q.Field_Diff) -> bool {
  q.check_field(diffs, "code", code, s.result.code)
  q.check_field(diffs, "execution_error", gql.Exec_Error.None, s.result.err)
  if len(diffs) == 0 {
-  name := r.case_input
-  if name == "skipped_fragment_alias" { name = "skipped_alias" }
-  fmt.println("PASS", name)
+  fmt.println("PASS", r.case_input)
  }
  return len(diffs) == 0
 }

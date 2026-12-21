@@ -43,7 +43,7 @@ SINGLE_SPEC = "graphql/specs/single_policy.qnt"
 SINGLE_WITNESSES = (
     ("positive", "w_positive"),
     ("duplicate", "w_duplicate"),
-    ("skipped_alias", "w_skipped_alias"),
+    ("skipped_fragment_alias", "w_skipped_alias"),
     ("late_invalid", "w_late_invalid"),
 )
 HTTP_SPEC = "graphql/specs/http_dispatch.qnt"

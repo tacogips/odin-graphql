@@ -39,7 +39,23 @@ WITNESSES = [
     ("output_abort", "w_output_abort"),
 ]
 SINGLE_SPEC = "graphql/specs/single_policy.qnt"
-SINGLE_WITNESSES = ("positive", "duplicate", "skipped_alias", "late_invalid")
+# (case name, Quint witness invariant) for the single-policy spec.
+SINGLE_WITNESSES = (
+    ("positive", "w_positive"),
+    ("duplicate", "w_duplicate"),
+    ("skipped_alias", "w_skipped_alias"),
+    ("late_invalid", "w_late_invalid"),
+)
+HTTP_SPEC = "graphql/specs/http_dispatch.qnt"
+# Quint sample and step bounds shared by several runs.
+SMOKE_SAMPLES = 2000
+WITNESS_SAMPLES = 50000
+RANDOM_SAMPLES = 100
+RANDOM_TRACES = 100
+ADMISSION_STEPS = 12
+SINGLE_STEPS = 5
+DISPATCH_STEPS = 8
+DISPATCH_INVARIANT_STEPS = 6
 SEED = "0x6b0e1"
 
 results = []  # (name, ok, command, exit, log)
@@ -177,11 +193,11 @@ def quint_checks():
     ok, _, _ = check("quint-typecheck", [q, "typecheck", SPEC])
     if not ok:
         return
-    check("quint-random-invariant", [q, "run", SPEC, "--backend=rust", "--main=admission", "--invariant=safe", "--max-samples=2000", "--max-steps=12", "--seed=" + SEED])
+    check("quint-random-invariant", [q, "run", SPEC, "--backend=rust", "--main=admission", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % ADMISSION_STEPS, "--seed=" + SEED])
     # Quint emits _apalache-out relative to its working directory.
     check("quint-verify-tlc", [
         q, "verify", os.path.abspath(SPEC), "--main=admission", "--backend=tlc",
-        "--invariant=safe", "--max-steps=12",
+        "--invariant=safe", "--max-steps=%d" % ADMISSION_STEPS,
     ], cwd=RAVEN)
     # Witness invariants are violated by traces of each scenario: exit 1 is expected.
     for scenario, inv in WITNESSES:
@@ -190,7 +206,7 @@ def quint_checks():
             os.remove(out)
         ok, _, log = check(
             "trace-" + scenario,
-            [q, "run", SPEC, "--backend=rust", "--main=admission", "--invariant=" + inv, "--max-samples=50000", "--max-steps=12", "--seed=" + SEED, "--out-itf=" + out],
+            [q, "run", SPEC, "--backend=rust", "--main=admission", "--invariant=" + inv, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % ADMISSION_STEPS, "--seed=" + SEED, "--out-itf=" + out],
             expect=(1,),
         )
         if ok and not os.path.exists(out):
@@ -199,7 +215,7 @@ def quint_checks():
     rand = os.path.join(TRACES, "random_{seq}.itf.json")
     for old in glob.glob(os.path.join(TRACES, "random_*.itf.json")):
         os.remove(old)
-    check("trace-random", [q, "run", SPEC, "--backend=rust", "--main=admission", "--max-samples=100", "--n-traces=100", "--max-steps=12", "--seed=" + SEED, "--out-itf=" + rand])
+    check("trace-random", [q, "run", SPEC, "--backend=rust", "--main=admission", "--max-samples=%d" % RANDOM_SAMPLES, "--n-traces=%d" % RANDOM_TRACES, "--max-steps=%d" % ADMISSION_STEPS, "--seed=" + SEED, "--out-itf=" + rand])
 
 
 # ---------------------------------------------------------------- single policy
@@ -209,12 +225,13 @@ def single_policy_checks():
     if not ok:
         return
     check("single-tests", [q, "test", SINGLE_SPEC, "--main=single_policy"])
-    check("single-invariant", [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=safe", "--max-samples=2000", "--max-steps=5", "--seed=" + SEED])
+    check("single-invariant", [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % SINGLE_STEPS, "--seed=" + SEED])
     paths = []
-    single_traces = tempfile.mkdtemp(prefix="single-", dir=TRACES)
-    for witness in SINGLE_WITNESSES:
+    # Isolated from the admission traces replayed by replay_checks.
+    single_traces = tempfile.mkdtemp(prefix="single-", dir=scratch)
+    for witness, invariant in SINGLE_WITNESSES:
         path = os.path.join(single_traces, witness + ".itf.json")
-        ok, _, log = check("single-trace-" + witness, [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=w_" + witness, "--max-samples=50000", "--max-steps=5", "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
+        ok, _, log = check("single-trace-" + witness, [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=" + invariant, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % SINGLE_STEPS, "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
         exists = ok and os.path.isfile(path)
         record("single-witness-" + witness, exists, path, 0 if exists else 1, log)
         paths.append(path)
@@ -225,7 +242,7 @@ def single_policy_checks():
         return
     ok, out, log = check("single-replay-original", [exe] + paths)
     # Require explicit per-case evidence, not merely an executable's exit status.
-    for witness in SINGLE_WITNESSES:
+    for witness, _ in SINGLE_WITNESSES:
         seen = ok and ("PASS " + witness) in out
         record("single-replay-" + witness, seen, exe, 0 if seen else 1, log)
     doc = load(paths[0])
@@ -242,7 +259,6 @@ def single_policy_checks():
 
 
 # ---------------------------------------------------------------- HTTP dispatch replay
-HTTP_SPEC = "graphql/specs/http_dispatch.qnt"
 HTTP_WITNESSES = {
     "pending_preflight": 'phase == "preflight"',
     "denial": 'op == "identity" and input == "deny"',
@@ -275,7 +291,7 @@ def http_dispatch_replay_checks():
         path = os.path.join(dispatch_dir, witness + ".itf.json")
         ok, _, log = check("http-dispatch-witness-" + witness, [
             tool("quint"), "run", spec, "--backend=rust", "--main=http_dispatch",
-            "--invariant=w_" + witness, "--max-samples=50000", "--max-steps=8",
+            "--invariant=w_" + witness, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % DISPATCH_STEPS,
             "--seed=" + SEED, "--out-itf=" + path,
         ], expect=(1,), cwd=dispatch_dir)
         present = ok and os.path.isfile(path)
@@ -367,7 +383,8 @@ def replay_checks():
     check("lifecycle-unit-tests", [tool("odin"), "test", "graphql/replay", "-out:" + os.path.join(BIN, "lifecycle_test")])
     if not ok:
         return
-    traces = sorted(p for p in glob.glob(os.path.join(TRACES, "*.itf.json")) if not os.path.basename(p).startswith("single_"))
+    # Single-policy traces live under scratch, so TRACES holds only admission traces.
+    traces = sorted(glob.glob(os.path.join(TRACES, "*.itf.json")))
     if len(traces) != len(WITNESSES) + 100:
         record("replay-traces", False, "unexpected trace count in " + TRACES, 1, "")
         print("FAIL replay: unexpected trace count", len(traces))
@@ -400,9 +417,9 @@ def replay_checks():
 def main():
     try:
         check("http-dispatch-proof", [tool("lean"), "-DwarningAsError=true", "graphql/proofs/HttpDispatch.lean"])
-        check("http-dispatch-tests", [tool("quint"), "test", "graphql/specs/http_dispatch.qnt", "--main=http_dispatch"])
+        check("http-dispatch-tests", [tool("quint"), "test", HTTP_SPEC, "--main=http_dispatch"])
         # Six transitions reach dispatch, callback completion, and terminal stuttering.
-        check("http-dispatch-invariant", [tool("quint"), "run", "graphql/specs/http_dispatch.qnt", "--backend=rust", "--main=http_dispatch", "--invariant=safe", "--max-samples=2000", "--max-steps=6", "--seed=" + SEED])
+        check("http-dispatch-invariant", [tool("quint"), "run", HTTP_SPEC, "--backend=rust", "--main=http_dispatch", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % DISPATCH_INVARIANT_STEPS, "--seed=" + SEED])
         http_dispatch_replay_checks()
         lean_checks()
         quint_checks()

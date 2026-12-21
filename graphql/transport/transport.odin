@@ -311,6 +311,13 @@ finish_connection :: proc(client: net.TCP_Socket) {
 	}
 }
 
+// Private adapter running the standard gql.execute_json; the mounted server
+// travels as the executor context.
+@(private)
+execute_standard :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
+	return gql.execute_json(cast(^gql.Server)ctx, principal, body, limits, allocator)
+}
+
 // Accepts one connection, serves at most one request and closes it. Returns
 // the HTTP status written (0 when nothing was written).
 serve_one :: proc(
@@ -324,7 +331,44 @@ serve_one :: proc(
 	status: int,
 	err: Serve_Error,
 ) {
-	if server == nil || identify == nil {
+	if server == nil {
+		return 0, .Invalid_Config
+	}
+	return serve_accepted(listener, execute_standard, server, identify, identify_ctx, limits, allocator)
+}
+
+// Serves one request using a borrowed, synchronous executor and context.
+serve_one_with_executor :: proc(
+	listener: net.TCP_Socket,
+	execute: Execute_Proc,
+	execute_ctx: rawptr,
+	identify: Identify_Proc,
+	identify_ctx: rawptr,
+	limits: gql.Limits,
+	allocator := context.allocator,
+) -> (
+	status: int,
+	err: Serve_Error,
+) {
+	return serve_accepted(listener, execute, execute_ctx, identify, identify_ctx, limits, allocator)
+}
+
+// Common path for both entry points: validate configuration and limits, accept,
+// set timeouts and finish the connection on every exit.
+@(private)
+serve_accepted :: proc(
+	listener: net.TCP_Socket,
+	execute: Execute_Proc,
+	execute_ctx: rawptr,
+	identify: Identify_Proc,
+	identify_ctx: rawptr,
+	limits: gql.Limits,
+	allocator: mem.Allocator,
+) -> (
+	status: int,
+	err: Serve_Error,
+) {
+	if execute == nil || identify == nil {
 		return 0, .Invalid_Config
 	}
 	if gql.validate_limits(limits) != .None {
@@ -337,29 +381,12 @@ serve_one :: proc(
 	defer finish_connection(client)
 	net.set_option(client, .Receive_Timeout, IO_TIMEOUT)
 	net.set_option(client, .Send_Timeout, IO_TIMEOUT)
-	return serve_connection(client, server, nil, nil, identify, identify_ctx, limits, allocator)
-}
-
-// Serves one request using a borrowed, synchronous executor and context.
-serve_one_with_executor :: proc(
- listener: net.TCP_Socket, execute: Execute_Proc, execute_ctx: rawptr,
- identify: Identify_Proc, identify_ctx: rawptr, limits: gql.Limits,
- allocator := context.allocator,
-) -> (status: int, err: Serve_Error) {
- if execute == nil || identify == nil {return 0, .Invalid_Config}
- if gql.validate_limits(limits) != .None {return 0, .Invalid_Limits}
- client, _, aerr := net.accept_tcp(listener)
- if aerr != nil {return 0, .Accept_Failed}
- defer finish_connection(client)
- net.set_option(client, .Receive_Timeout, IO_TIMEOUT)
- net.set_option(client, .Send_Timeout, IO_TIMEOUT)
- return serve_connection(client, nil, execute, execute_ctx, identify, identify_ctx, limits, allocator)
+	return serve_connection(client, execute, execute_ctx, identify, identify_ctx, limits, allocator)
 }
 
 @(private)
 serve_connection :: proc(
 	client: net.TCP_Socket,
-	server: ^gql.Server,
 	execute: Execute_Proc,
 	execute_ctx: rawptr,
 	identify: Identify_Proc,
@@ -438,7 +465,11 @@ serve_connection :: proc(
 	}
 	// 7. Exact Content-Length bytes; surplus (pipelined) bytes are ignored.
 	want := int(head.content_length)
-	if execute != nil && want == 0 {return reply(client, bad_request(), allocator)}
+	// An empty body is never a valid request. Both entry points answer 400
+	// BAD_REQUEST (the reply execute_json gives) without calling the executor.
+	if want == 0 {
+		return reply(client, bad_request(), allocator)
+	}
 	body, merr := make([]byte, want, allocator)
 	if merr != nil {
 		reject_response(client, Reject{status = 500, code = .Internal})
@@ -460,13 +491,7 @@ serve_connection :: proc(
 		got += n
 	}
 	// 8. Execute and map the outcome.
-	resp: gql.Response
-	xerr: gql.Exec_Error
-	if execute != nil {
-		resp, xerr = execute(execute_ctx, principal, body, limits, allocator)
-	} else {
-		resp, xerr = gql.execute_json(server, principal, body, limits, allocator)
-	}
+	resp, xerr := execute(execute_ctx, principal, body, limits, allocator)
 	defer gql.destroy_response(&resp, allocator)
 	if xerr != .None {
 		reject_response(client, Reject{status = 500, code = .Internal})

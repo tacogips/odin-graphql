@@ -17,6 +17,22 @@ State :: struct {
  observation: Live_Observation,
 }
 
+// Probe request framing shared by every synthetic loopback request.
+REQUEST_PREFIX :: "POST /graphql HTTP/1.1\r\nHost: localhost\r\n"
+REQUEST_JSON_TYPE :: "Content-Type: application/json\r\n"
+REQUEST_COMPLETE :: REQUEST_PREFIX + REQUEST_JSON_TYPE + "Content-Length: 2\r\n\r\n{}"
+REQUEST_EMPTY_BODY :: REQUEST_PREFIX + REQUEST_JSON_TYPE + "Content-Length: 0\r\n\r\n"
+REQUEST_TRUNCATED_BODY :: REQUEST_PREFIX + REQUEST_JSON_TYPE + "Content-Length: 2\r\n\r\n{"
+REQUEST_BAD_LENGTH :: REQUEST_PREFIX + "Content-Length: nope\r\n\r\n"
+REQUEST_OVERSIZED :: REQUEST_PREFIX + REQUEST_JSON_TYPE + "Content-Length: 999999999\r\n\r\n"
+
+PROBE_BODY_LEN :: 2 // the "{}" payload
+PROBE_BODY_FIRST_BYTES :: 1 // bytes delivered before the observer releases the rest
+PROBE_BODY_TAIL :: "}"
+PROBE_HEADER_TAIL_LEN :: 5 // "\r\n\r\n" plus the first body byte, split across writes
+STATUS_LINE_PREFIX_LEN :: 12 // "HTTP/1.1 NNN"
+STATUS_CODE_OFFSET :: 9
+
 FIELDS :: []string{"phase", "status", "calls", "auth_calls", "order", "op", "input"}
 
 decode_action :: proc(row: q.Record, allocator: mem.Allocator) -> (action: Action, err: q.Decode_Error) {
@@ -96,14 +112,7 @@ replay_dispatch :: proc(state: ^State, action: Action) -> bool {
  }
  if !snapshot.seen { fmt.eprintf("missing live snapshot for phase %s\n", phase); return false }
  if phase == "terminal" && action.op != "stutter" {
-  valid_status := false
-  switch action.op {
-  case "preflight": valid_status = (action.input == "bad" && snapshot.status == 400) || (action.input == "large" && snapshot.status == 413)
-  case "identity": valid_status = action.input == "deny" && snapshot.status == 401
-  case "body": valid_status = action.input != "complete" && snapshot.status == 400
-  case "finish": valid_status = (action.input == "success" && snapshot.status == 200) || (action.input == "rejection" && snapshot.status == 400) || (action.input == "error" && snapshot.status == 500)
-  }
-  if !valid_status { return false }
+  if !terminal_status_matches(action, snapshot.status) { return false }
  }
  record_index += 1
  state.phase = phase
@@ -113,6 +122,24 @@ replay_dispatch :: proc(state: ^State, action: Action) -> bool {
  state.observation.order = snapshot.order
  state.observation.order_len = snapshot.order_len
  return true
+}
+
+// Terminal HTTP status each terminating action must observe.
+terminal_status_matches :: proc(action: Action, status: int) -> bool {
+ switch action.op {
+ case "preflight":
+  bad := action.input == "bad" && status == 400
+  large := action.input == "large" && status == 413
+  return bad || large
+ case "identity": return action.input == "deny" && status == 401
+ case "body": return action.input != "complete" && status == 400
+ case "finish":
+  success := action.input == "success" && status == 200
+  rejection := action.input == "rejection" && status == 400
+  failure := action.input == "error" && status == 500
+  return success || rejection || failure
+ }
+ return false
 }
 
 prepare_request :: proc(path: string) -> bool {
@@ -138,11 +165,11 @@ prepare_request :: proc(path: string) -> bool {
  recording.allow = identity == "allow"
  recording.rejection = finish == "rejection"
  recording.fail = finish == "error"
- request := "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
- if body == "missing" { request = "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n" }
- if body == "truncated" { request = "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{" }
- if preflight == "bad" { request = "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n" }
- if preflight == "large" { request = "POST /graphql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 999999999\r\n\r\n" }
+ request := REQUEST_COMPLETE
+ if body == "missing" { request = REQUEST_EMPTY_BODY }
+ if body == "truncated" { request = REQUEST_TRUNCATED_BODY }
+ if preflight == "bad" { request = REQUEST_BAD_LENGTH }
+ if preflight == "large" { request = REQUEST_OVERSIZED }
  probe_zero_body = body == "missing"
  probe_truncated = body == "truncated"
  _, ok := observe_live_request(request, &recording)
@@ -217,7 +244,7 @@ live_execute :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limits, a
  observation := cast(^Live_Observation)ctx
  capture_snapshot(observation, &observation.admitted)
  observation.calls += 1
- if len(body) != 2 || body[0] != '{' || body[1] != '}' {
+ if string(body) != "{}" {
   probe_failed = true
   return {}, .Out_Of_Memory
  }
@@ -262,14 +289,14 @@ when transport.RECV_OBSERVER_ENABLED {
    probe_header_released = true
    if !send_fragment(probe_remainder) { probe_failed = true; _ = net.shutdown(probe_client, .Send) }
   case .Body:
-   if want != 2 || got > 1 { probe_failed = true; _ = net.shutdown(probe_client, .Send); return }
-   if got == 1 && !probe_body_released {
+   if want != PROBE_BODY_LEN || got > PROBE_BODY_FIRST_BYTES { probe_failed = true; _ = net.shutdown(probe_client, .Send); return }
+   if got == PROBE_BODY_FIRST_BYTES && !probe_body_released {
     capture_snapshot(probe_observation, &probe_observation.body)
     if probe_observation.calls != 0 { probe_failed = true }
     probe_body_released = true
     if probe_truncated {
      if net.shutdown(probe_client, .Send) != nil { probe_failed = true } else { probe_eof_sent = true }
-    } else if !send_fragment("}") {
+    } else if !send_fragment(PROBE_BODY_TAIL) {
      probe_failed = true
      _ = net.shutdown(probe_client, .Send)
     }
@@ -297,7 +324,7 @@ observe_live_request :: proc(request: string, observation: ^Live_Observation) ->
  probe_client = client
  probe_observation = observation
  probe_remainder = request[split:]
- if len(probe_remainder) > 4 { probe_remainder = probe_remainder[:5] }
+ if len(probe_remainder) > len("\r\n\r\n") { probe_remainder = probe_remainder[:PROBE_HEADER_TAIL_LEN] }
  probe_failed = false
  probe_header_released = false
  probe_body_released = false
@@ -308,17 +335,23 @@ observe_live_request :: proc(request: string, observation: ^Live_Observation) ->
  }
  if !send_fragment(request[:split]) { return 0, false }
  served_status, serve_err := transport.serve_one_with_executor(listener, live_execute, observation, live_identify, observation, gql.default_limits())
- if probe_failed || !probe_header_released || (observation.allow && observation.auth_calls > 0 && !probe_zero_body && !probe_body_released) { return 0, false }
- if probe_truncated && observation.allow && observation.auth_calls > 0 && (!probe_eof_sent || served_status != 400 || observation.calls != 0) { return 0, false }
+ identity_admitted := observation.allow && observation.auth_calls > 0
+ body_expected := identity_admitted && !probe_zero_body
+ if probe_failed || !probe_header_released { return 0, false }
+ if body_expected && !probe_body_released { return 0, false }
+ if probe_truncated && identity_admitted {
+  truncation_observed := probe_eof_sent && served_status == 400 && observation.calls == 0
+  if !truncation_observed { return 0, false }
+ }
  if serve_err != .None && serve_err != .Out_Of_Memory { return 0, false }
  reply: [1024]byte
  received := 0
- for received < 12 {
+ for received < STATUS_LINE_PREFIX_LEN {
   n, recv_err := net.recv_tcp(client, reply[received:])
   if recv_err != nil || n <= 0 { return 0, false }
   received += n
  }
- status, ok := strconv.parse_int(string(reply[9:12]), 10)
+ status, ok := strconv.parse_int(string(reply[STATUS_CODE_OFFSET:STATUS_LINE_PREFIX_LEN]), 10)
  if !ok || int(status) != served_status { return 0, false }
  capture_snapshot(observation, &observation.terminal, int(status))
  return int(status), true

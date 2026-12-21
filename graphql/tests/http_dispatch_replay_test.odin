@@ -4,7 +4,6 @@ import gql ".."
 import "../transport"
 import "core:net"
 import "core:testing"
-import "core:time"
 import "core:mem"
 
 // Strings in these values are borrowed from the trace and expire with it.
@@ -69,8 +68,8 @@ observe_dispatch_request :: proc(t: ^testing.T, request, body: string, allow, fa
  testing.expect(t, err == nil)
  if err != nil {return}
  defer net.close(client)
- net.set_option(client, .Receive_Timeout, 5 * time.Second)
- net.set_option(client, .Send_Timeout, 5 * time.Second)
+ net.set_option(client, .Receive_Timeout, transport.IO_TIMEOUT)
+ net.set_option(client, .Send_Timeout, transport.IO_TIMEOUT)
  _, send_err := net.send_tcp(client, transmute([]byte)request)
  testing.expect(t, send_err == nil)
  if send_err != nil {return}

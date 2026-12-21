@@ -3,7 +3,6 @@ package main
 import gql "../.."
 import "../../transport"
 import "core:net"
-import "core:time"
 import "core:strconv"
 import "core:mem"
 import "core:os"
@@ -287,8 +286,8 @@ observe_live_request :: proc(request: string, observation: ^Live_Observation) ->
  client, dial_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = port})
  if dial_err != nil { return 0, false }
  defer net.close(client)
- net.set_option(client, .Receive_Timeout, 5 * time.Second)
- net.set_option(client, .Send_Timeout, 5 * time.Second)
+ net.set_option(client, .Receive_Timeout, transport.IO_TIMEOUT)
+ net.set_option(client, .Send_Timeout, transport.IO_TIMEOUT)
  // Split inside the terminator so a real accepted connection must read again.
  split := -1
  for i in 0..<len(request)-3 {

@@ -722,7 +722,7 @@ exec_root :: proc(e: ^Exec, node: ^Pnode, kind: Op_Kind, first: bool) -> Res {
 		fail(e.c, .Internal)
 		return .Terminal
 	}
-	v, rerr := call_resolve(e.c, e.srv, e.principal, root, kind, node.field, node.args)
+	v, rerr := call_resolve(e.c, e.srv, e.principal, root, kind, node.field, node.rargs)
 	if rerr != .None && is_nn(node.ftype) {
 		// The whole data section becomes null: write nothing for this root so a
 		// near-full buffer cannot replace the resolver failure.

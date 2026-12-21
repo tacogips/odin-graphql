@@ -27,6 +27,9 @@ Value_Kind :: enum u8 {
 Value :: struct {
 	kind:   Value_Kind,
 	b:      bool,
+	// Engine metadata for input lists. True only for a wrapper made by
+	// singleton coercion. Ignored by equality, serialization and output.
+	implicit_list: bool,
 	i:      i64,
 	f:      f64,
 	s:      string, // String and Enum payload
@@ -47,6 +50,12 @@ v_str :: proc(s: string) -> Value {return Value{kind = .String, s = s}}
 v_enum :: proc(s: string) -> Value {return Value{kind = .Enum, s = s}}
 v_list :: proc(items: []Value) -> Value {return Value{kind = .List, items = items}}
 v_obj :: proc(fields: []Field_Value) -> Value {return Value{kind = .Object, fields = fields}}
+
+// Reports whether `v` is an input list wrapper created by automatic singleton
+// coercion. Explicit lists, empty lists and non-lists report false.
+list_was_implicit :: proc(v: Value) -> bool {
+	return v.kind == .List && v.implicit_list
+}
 
 // Looks up an object member by name.
 value_get :: proc(v: Value, name: string) -> (Value, bool) {

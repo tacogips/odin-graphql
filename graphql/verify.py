@@ -258,6 +258,92 @@ def single_policy_checks():
     record("single-restored-evidence", restored, exe, 0 if restored else 1, log)
 
 
+# ---------------------------------------------------------------- list origin
+LIST_SPEC = "graphql/specs/list_origin.qnt"
+LIST_LEAN = "graphql/proofs/ListOrigin.lean"
+LIST_STEPS = 7
+LIST_WITNESSES = (
+    ("explicit_first", "w_explicit_masks_nothing"),
+    ("implicit_wins", "w_implicit_wins"),
+    ("skipped_implicit", "w_skipped_implicit"),
+    ("revalidated", "w_revalidated"),
+    ("all_skipped", "w_all_skipped"),
+    ("nested_scalar", "w_nested_scalar"),
+)
+
+
+def list_origin_checks():
+    ok, _, log = check("list-origin-proof", [tool("lean"), "-DwarningAsError=true", LIST_LEAN])
+    with open(LIST_LEAN) as f:
+        text = f.read()
+    gaps = re.findall(r"\b(sorry|admit|axiom|native_decide)\b", re.sub(r"--[^\n]*", "", text))
+    record("list-origin-proof-no-gaps", not gaps, "scan " + LIST_LEAN, 0 if not gaps else 1, log)
+    q = tool("quint")
+    ok, _, _ = check("list-origin-typecheck", [q, "typecheck", LIST_SPEC])
+    if not ok:
+        return
+    check("list-origin-tests", [q, "test", LIST_SPEC, "--main=list_origin"])
+    check("list-origin-invariant", [q, "run", LIST_SPEC, "--backend=rust", "--main=list_origin", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % LIST_STEPS, "--seed=" + SEED])
+    tlc_dir = tempfile.mkdtemp(prefix="list-origin-tlc-", dir=scratch)
+    check("list-origin-tlc", [q, "verify", os.path.abspath(LIST_SPEC), "--main=list_origin", "--backend=tlc", "--invariant=safe", "--max-steps=%d" % LIST_STEPS], cwd=tlc_dir)
+    traces_dir = tempfile.mkdtemp(prefix="list-origin-", dir=scratch)
+    paths = {}
+    for witness, invariant in LIST_WITNESSES:
+        path = os.path.join(traces_dir, witness + ".itf.json")
+        ok, _, log = check("list-origin-trace-" + witness, [q, "run", LIST_SPEC, "--backend=rust", "--main=list_origin", "--invariant=" + invariant, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % LIST_STEPS, "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
+        present = ok and os.path.isfile(path)
+        record("list-origin-witness-" + witness, present, path, 0 if present else 1, log)
+        if present:
+            paths[witness] = path
+    exe = os.path.join(BIN, "list_origin_replay")
+    built, _, _ = check("list-origin-replay-build", [tool("odin"), "build", "graphql/replay/list_origin", "-out:" + exe])
+    if not built or len(paths) != len(LIST_WITNESSES):
+        record("list-origin-replay-prerequisites", False, exe, 1, "")
+        return
+    for witness, path in paths.items():
+        ok, out, log = check("list-origin-replay-" + witness, [exe, path])
+        seen = ok and "PASS resolved" in out
+        record("list-origin-replay-evidence-" + witness, seen, exe, 0 if seen else 1, log)
+
+    def first_resolved(doc):
+        for i, s in enumerate(doc["states"]):
+            if s["phase"] == "resolved":
+                return i
+        return -1
+
+    # Control one flips the modeled bit after revalidation.
+    doc = load(paths["revalidated"])
+    idx = first_resolved(doc)
+    if idx < 0 or doc["states"][idx]["a_kind"] != "single":
+        record("list-origin-control-bit-source", False, paths["revalidated"], 1, "")
+    else:
+        for s in doc["states"][idx:]:
+            s["observed"] = not s["observed"]
+        altered = os.path.join(TAMPER, "list-origin-flipped-bit.itf.json")
+        save(altered, doc)
+        failed, out, log = check("list-origin-control-bit", [exe, altered], expect=(1,))
+        good = failed and "ORIGIN_MISMATCH" in out and ("step %d " % idx) in out
+        record("list-origin-control-bit-diagnostic", good, exe, 0 if good else 1, log)
+        ok, out, log = check("list-origin-control-bit-restored", [exe, paths["revalidated"]])
+        record("list-origin-control-bit-pristine", ok and "PASS resolved" in out, exe, 0 if ok else 1, log)
+    # Control two changes a merge input while the history stays stale.
+    doc = load(paths["explicit_first"])
+    idx = first_resolved(doc)
+    if idx < 0 or not doc["states"][idx]["b_present"] or not doc["states"][idx]["b_inc"] or doc["states"][idx]["b_kind"] != "single":
+        record("list-origin-control-merge-source", False, paths["explicit_first"], 1, "")
+    else:
+        first = next(i for i, s in enumerate(doc["states"]) if s["phase"] != "start")
+        for s in doc["states"][first:]:
+            s["b_inc"] = False
+        altered = os.path.join(TAMPER, "list-origin-changed-merge.itf.json")
+        save(altered, doc)
+        failed, out, log = check("list-origin-control-merge", [exe, altered], expect=(1,))
+        good = failed and "ORIGIN_MISMATCH" in out and ("step %d " % first) in out
+        record("list-origin-control-merge-diagnostic", good, exe, 0 if good else 1, log)
+        ok, out, log = check("list-origin-control-merge-restored", [exe, paths["explicit_first"]])
+        record("list-origin-control-merge-pristine", ok and "PASS resolved" in out, exe, 0 if ok else 1, log)
+
+
 # ---------------------------------------------------------------- HTTP dispatch replay
 HTTP_WITNESSES = {
     "pending_preflight": 'phase == "preflight"',
@@ -425,6 +511,7 @@ def main():
         quint_checks()
         replay_checks()
         single_policy_checks()
+        list_origin_checks()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print("\n== summary ==")

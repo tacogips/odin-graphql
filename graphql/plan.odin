@@ -18,7 +18,9 @@ Pnode :: struct {
 	field:      string, // schema field name
 	ftype:      Type_Ref,
 	named_kind: Named_Kind,
-	args:       Value,
+	args:       Value, // first occurrence, used for equality and authorization
+	rargs:      Value, // resolver view, list origin ORed over included occurrences
+	rargs_seeded: bool, // rargs holds bits of an included occurrence
 	first_seq:  int, // sequence of the first included occurrence, -1 if none
 	children:   [dynamic]^Pnode,
 }
@@ -369,6 +371,67 @@ find_child :: proc(parent: ^Pnode, key: string) -> ^Pnode {
 	return nil
 }
 
+// Returns `base` with list origin bits ORed with those of `other`. `other` is
+// equal to `base` by value_equal. With `reset`, base bits are treated as false.
+// Unchanged subtrees are shared. Changed paths are copied before writing.
+@(private)
+merge_origin :: proc(c: ^Ctx, base, other: Value, reset: bool) -> (Value, bool, bool) {
+	out := base
+	changed := false
+	switch base.kind {
+	case .List:
+		bit := (!reset && base.implicit_list) || (other.kind == .List && other.implicit_list)
+		if bit != base.implicit_list {
+			out.implicit_list = bit
+			changed = true
+		}
+		for i in 0 ..< len(base.items) {
+			o: Value
+			if other.kind == .List && i < len(other.items) {
+				o = other.items[i]
+			}
+			r, ch, ok := merge_origin(c, base.items[i], o, reset)
+			if !ok {
+				return {}, false, false
+			}
+			if ch {
+				if raw_data(out.items) == raw_data(base.items) {
+					items := make([]Value, len(base.items))
+					if len(items) != len(base.items) {
+						return {}, false, fail(c, .Internal)
+					}
+					copy(items, base.items)
+					out.items = items
+				}
+				out.items[i] = r
+				changed = true
+			}
+		}
+	case .Object:
+		for i in 0 ..< len(base.fields) {
+			o, _ := value_get(other, base.fields[i].name)
+			r, ch, ok := merge_origin(c, base.fields[i].value, o, reset)
+			if !ok {
+				return {}, false, false
+			}
+			if ch {
+				if raw_data(out.fields) == raw_data(base.fields) {
+					fields := make([]Field_Value, len(base.fields))
+					if len(fields) != len(base.fields) {
+						return {}, false, fail(c, .Internal)
+					}
+					copy(fields, base.fields)
+					out.fields = fields
+				}
+				out.fields[i].value = r
+				changed = true
+			}
+		}
+	case .Absent, .Null, .Bool, .Int, .Float, .String, .Enum:
+	}
+	return out, changed, true
+}
+
 @(private)
 walk_sels :: proc(w: ^Walk, sels: []Ast_Sel, parent_type: string, parent: ^Pnode, included: bool, depth: int) -> bool {
 	if !within(w.c, .Depth, depth, w.c.limits.depth) {
@@ -491,10 +554,20 @@ walk_sels :: proc(w: ^Walk, sels: []Ast_Sel, parent_type: string, parent: ^Pnode
 				node.ftype = ftype
 				node.named_kind = nk
 				node.args = args
+				node.rargs = args
 				node.first_seq = -1
 				append(&parent.children, node)
+				// Unseeded until the first included occurrence.
+				node.rargs_seeded = included && inc
 			} else if node.field != node_field || !value_equal(node.args, args) {
 				return fail(w.c, .Validation)
+			} else if included && inc {
+				r, _, mok := merge_origin(w.c, node.rargs, args, !node.rargs_seeded)
+				if !mok {
+					return false
+				}
+				node.rargs = r
+				node.rargs_seeded = true
 			}
 			finc := included && inc
 			if finc && node.first_seq < 0 {

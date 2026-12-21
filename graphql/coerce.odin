@@ -153,7 +153,9 @@ coerce_value :: proc(c: ^Ctx, srv: ^Server, v: Value, t: Type_Ref, json_mode: bo
 				}
 				items[i] = r
 			}
-			return v_list(items), true
+			out := v_list(items)
+			out.implicit_list = v.implicit_list
+			return out, true
 		}
 		// Singleton to list.
 		if !charge(c, .Input_Nodes, 1) {
@@ -168,7 +170,9 @@ coerce_value :: proc(c: ^Ctx, srv: ^Server, v: Value, t: Type_Ref, json_mode: bo
 			return {}, fail(c, .Internal)
 		}
 		items[0] = r
-		return v_list(items), true
+		out := v_list(items)
+		out.implicit_list = true
+		return out, true
 	}
 	switch inner.name {
 	case "Int":
@@ -304,7 +308,9 @@ coerce_json_any :: proc(c: ^Ctx, v: Value, depth: int) -> (Value, bool) {
 			}
 			items[i] = r
 		}
-		return v_list(items), !failed(c)
+		out := v_list(items)
+		out.implicit_list = v.implicit_list
+		return out, !failed(c)
 	case .Object:
 		fields := make([]Field_Value, len(v.fields))
 		if len(fields) != len(v.fields) {return {}, fail(c, .Internal)}

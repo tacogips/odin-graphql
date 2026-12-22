@@ -108,6 +108,9 @@ Type_Kind :: enum u8 {
 	Object,
 	Input_Object,
 	Enum,
+	// Opt-in scalar whose non-null value is an opaque JSON object. The Type_Def
+	// supplies the name and carries no fields, inputs or values.
+	JSON_Object,
 }
 
 // Output member of an Object type. Object members take no arguments.

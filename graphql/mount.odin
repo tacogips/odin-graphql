@@ -75,6 +75,7 @@ type_class :: proc(s: ^Schema, name: string) -> Type_Class {
 	}
 	switch td.kind {
 	case .Object: return .Object
+	case .JSON_Object: return .Scalar
 	case .Enum: return .Enum
 	case .Input_Object: return .Input
 	}
@@ -266,6 +267,10 @@ validate_schema :: proc(srv: ^Server, ra: ^Req_Arena) -> Config_Error {
 						return .Duplicate
 					}
 				}
+			}
+		case .JSON_Object:
+			if len(t.fields) > 0 || len(t.inputs) > 0 || len(t.values) > 0 {
+				return .Bad_Type_Ref
 			}
 		}
 	}

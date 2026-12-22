@@ -272,38 +272,52 @@ LIST_WITNESSES = (
 )
 
 
-def list_origin_checks():
-    ok, _, log = check("list-origin-proof", [tool("lean"), "-DwarningAsError=true", LIST_LEAN])
-    with open(LIST_LEAN) as f:
+def witnessed_replay_checks(prefix, lean, spec, module, steps, witnesses, evidence):
+    """Gap-free proof, model checks, seeded witnesses and their strict replay.
+
+    Returns (replay executable, {witness: trace path}), or None when the replay
+    cannot run. Every accepted witness must print `evidence`.
+    """
+    ok, _, log = check(prefix + "-proof", [tool("lean"), "-DwarningAsError=true", lean])
+    with open(lean) as f:
         text = f.read()
     gaps = re.findall(r"\b(sorry|admit|axiom|native_decide)\b", re.sub(r"--[^\n]*", "", text))
-    record("list-origin-proof-no-gaps", not gaps, "scan " + LIST_LEAN, 0 if not gaps else 1, log)
+    record(prefix + "-proof-no-gaps", not gaps, "scan " + lean, 0 if not gaps else 1, log)
     q = tool("quint")
-    ok, _, _ = check("list-origin-typecheck", [q, "typecheck", LIST_SPEC])
+    ok, _, _ = check(prefix + "-typecheck", [q, "typecheck", spec])
     if not ok:
-        return
-    check("list-origin-tests", [q, "test", LIST_SPEC, "--main=list_origin"])
-    check("list-origin-invariant", [q, "run", LIST_SPEC, "--backend=rust", "--main=list_origin", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % LIST_STEPS, "--seed=" + SEED])
-    tlc_dir = tempfile.mkdtemp(prefix="list-origin-tlc-", dir=scratch)
-    check("list-origin-tlc", [q, "verify", os.path.abspath(LIST_SPEC), "--main=list_origin", "--backend=tlc", "--invariant=safe", "--max-steps=%d" % LIST_STEPS], cwd=tlc_dir)
-    traces_dir = tempfile.mkdtemp(prefix="list-origin-", dir=scratch)
+        return None
+    main_flag = "--main=" + module
+    check(prefix + "-tests", [q, "test", spec, main_flag])
+    check(prefix + "-invariant", [q, "run", spec, "--backend=rust", main_flag, "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % steps, "--seed=" + SEED])
+    tlc_dir = tempfile.mkdtemp(prefix=prefix + "-tlc-", dir=scratch)
+    check(prefix + "-tlc", [q, "verify", os.path.abspath(spec), main_flag, "--backend=tlc", "--invariant=safe", "--max-steps=%d" % steps], cwd=tlc_dir)
+    traces_dir = tempfile.mkdtemp(prefix=prefix + "-", dir=scratch)
     paths = {}
-    for witness, invariant in LIST_WITNESSES:
+    for witness, invariant in witnesses:
         path = os.path.join(traces_dir, witness + ".itf.json")
-        ok, _, log = check("list-origin-trace-" + witness, [q, "run", LIST_SPEC, "--backend=rust", "--main=list_origin", "--invariant=" + invariant, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % LIST_STEPS, "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
+        ok, _, log = check(prefix + "-trace-" + witness, [q, "run", spec, "--backend=rust", main_flag, "--invariant=" + invariant, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % steps, "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
         present = ok and os.path.isfile(path)
-        record("list-origin-witness-" + witness, present, path, 0 if present else 1, log)
+        record(prefix + "-witness-" + witness, present, path, 0 if present else 1, log)
         if present:
             paths[witness] = path
-    exe = os.path.join(BIN, "list_origin_replay")
-    built, _, _ = check("list-origin-replay-build", [tool("odin"), "build", "graphql/replay/list_origin", "-out:" + exe])
-    if not built or len(paths) != len(LIST_WITNESSES):
-        record("list-origin-replay-prerequisites", False, exe, 1, "")
-        return
+    exe = os.path.join(BIN, module + "_replay")
+    built, _, _ = check(prefix + "-replay-build", [tool("odin"), "build", "graphql/replay/" + module, "-out:" + exe])
+    if not built or len(paths) != len(witnesses):
+        record(prefix + "-replay-prerequisites", False, exe, 1, "")
+        return None
     for witness, path in paths.items():
-        ok, out, log = check("list-origin-replay-" + witness, [exe, path])
-        seen = ok and "PASS resolved" in out
-        record("list-origin-replay-evidence-" + witness, seen, exe, 0 if seen else 1, log)
+        ok, out, log = check(prefix + "-replay-" + witness, [exe, path])
+        seen = ok and evidence in out
+        record(prefix + "-replay-evidence-" + witness, seen, exe, 0 if seen else 1, log)
+    return exe, paths
+
+
+def list_origin_checks():
+    replayed = witnessed_replay_checks("list-origin", LIST_LEAN, LIST_SPEC, "list_origin", LIST_STEPS, LIST_WITNESSES, "PASS resolved")
+    if replayed is None:
+        return
+    exe, paths = replayed
 
     def first_resolved(doc):
         for i, s in enumerate(doc["states"]):
@@ -342,6 +356,42 @@ def list_origin_checks():
         record("list-origin-control-merge-diagnostic", good, exe, 0 if good else 1, log)
         ok, out, log = check("list-origin-control-merge-restored", [exe, paths["explicit_first"]])
         record("list-origin-control-merge-pristine", ok and "PASS resolved" in out, exe, 0 if ok else 1, log)
+
+
+# ---------------------------------------------------------------- object scalar
+OBJECT_SPEC = "graphql/specs/json_object.qnt"
+OBJECT_LEAN = "graphql/proofs/JsonObject.lean"
+OBJECT_STEPS = 3
+OBJECT_WITNESSES = (
+    ("success", "w_success"),
+    ("mismatch", "w_mismatch"),
+    ("bad_input", "w_bad_input"),
+    ("bad_output", "w_bad_output"),
+    ("unmounted", "w_unmounted"),
+)
+
+
+def json_object_checks():
+    replayed = witnessed_replay_checks("json-object", OBJECT_LEAN, OBJECT_SPEC, "json_object", OBJECT_STEPS, OBJECT_WITNESSES, "PASS submitted")
+    if replayed is None:
+        return
+    exe, paths = replayed
+    # Flip only the expected resolver call count of a rejected request.
+    doc = load(paths["mismatch"])
+    idx = next((i for i, s in enumerate(doc["states"]) if s["phase"] == "done"), -1)
+    if idx < 0 or get_int(doc["states"][idx]["calls"]) != 0:
+        record("json-object-control-calls-source", False, paths["mismatch"], 1, "")
+        return
+    state = doc["states"][idx]
+    state["calls"] = put_int(state["calls"], 1)
+    altered = os.path.join(TAMPER, "json-object-calls.itf.json")
+    save(altered, doc)
+    failed, out, log = check("json-object-control-calls", [exe, altered], expect=(1,))
+    good = failed and "CALL_COUNT_MISMATCH" in out and ("step %d " % idx) in out
+    record("json-object-control-calls-diagnostic", good, exe, 0 if good else 1, log)
+    ok, out, log = check("json-object-control-calls-restored", [exe, paths["mismatch"]])
+    restored = ok and "PASS submitted" in out
+    record("json-object-control-calls-pristine", restored, exe, 0 if restored else 1, log)
 
 
 # ---------------------------------------------------------------- HTTP dispatch replay
@@ -512,6 +562,7 @@ def main():
         replay_checks()
         single_policy_checks()
         list_origin_checks()
+        json_object_checks()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print("\n== summary ==")

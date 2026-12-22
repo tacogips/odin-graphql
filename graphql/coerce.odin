@@ -2,6 +2,7 @@ package graphql
 
 import "core:math"
 import "core:strconv"
+import "core:unicode/utf8"
 
 // ---------------------------------------------------------------------------
 // Schema lookups
@@ -271,6 +272,11 @@ coerce_value :: proc(c: ^Ctx, srv: ^Server, v: Value, t: Type_Ref, json_mode: bo
 			return {}, false
 		}
 		return v_obj(out[:]), true
+	case .JSON_Object:
+		if v.kind != .Object || !opaque_strict(c, v, depth) {
+			return {}, fail(c, .Coercion)
+		}
+		return coerce_json_any(c, v, depth)
 	case .Object:
 	}
 	return {}, fail(c, .Internal)
@@ -324,6 +330,52 @@ coerce_json_any :: proc(c: ^Ctx, v: Value, depth: int) -> (Value, bool) {
 		return v_obj(fields), !failed(c)
 	}
 	return {}, fail(c, .Coercion)
+}
+
+// What wire decoding guarantees but a host-built tree may lack, checked for
+// object scalars: valid UTF-8, finite numbers and unique keys at every depth.
+// Depth and container width are checked before descent and record their own
+// Resource_Limit. A content violation only returns false, so the caller chooses
+// the error. Allocates nothing.
+@(private)
+opaque_strict :: proc(c: ^Ctx, v: Value, depth: int) -> bool {
+	if !within(c, .Depth, depth, c.limits.depth) {
+		return false
+	}
+	switch v.kind {
+	case .Absent, .Null, .Bool, .Int:
+	case .Float:
+		return !math.is_inf(v.f) && !math.is_nan(v.f)
+	case .String, .Enum:
+		return utf8.valid_string(v.s)
+	case .List:
+		if !within(c, .Container_Entries, len(v.items), c.limits.container_entries) {
+			return false
+		}
+		for it in v.items {
+			if !opaque_strict(c, it, depth + 1) {
+				return false
+			}
+		}
+	case .Object:
+		if !within(c, .Container_Entries, len(v.fields), c.limits.container_entries) {
+			return false
+		}
+		for f, i in v.fields {
+			if !utf8.valid_string(f.name) {
+				return false
+			}
+			for earlier in v.fields[:i] {
+				if earlier.name == f.name {
+					return false
+				}
+			}
+			if !opaque_strict(c, f.value, depth + 1) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Static variable-to-location compatibility.

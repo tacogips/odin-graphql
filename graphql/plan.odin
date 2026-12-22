@@ -9,6 +9,7 @@ Named_Kind :: enum u8 {
 	Scalar,
 	Enum,
 	Object,
+	JSON_Object,
 }
 
 // Merged field node. Children are merged by response key.
@@ -536,7 +537,12 @@ walk_sels :: proc(w: ^Walk, sels: []Ast_Sel, parent_type: string, parent: ^Pnode
 				if !found {
 					return fail(w.c, .Internal)
 				}
-				nk = td.kind == .Enum ? .Enum : .Object
+				switch td.kind {
+				case .Object: nk = .Object
+				case .Enum: nk = .Enum
+				case .JSON_Object: nk = .JSON_Object
+				case .Input_Object: return fail(w.c, .Internal) // refused at mount
+				}
 			}
 			if nk == .Object {
 				if !s.has_set {

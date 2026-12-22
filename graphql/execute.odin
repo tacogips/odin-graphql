@@ -608,6 +608,16 @@ write_leaf :: proc(e: ^Exec, node: ^Pnode, name: string, v: Value) -> Res {
 	return Res.Bubble
 }
 
+// Writes an object-scalar leaf. inspect_raw has already bounded the raw tree,
+// so only its shape and content can fail here.
+@(private)
+write_json_object :: proc(e: ^Exec, v: Value) -> Res {
+	if v.kind != .Object || !opaque_strict(e.c, v, 1) {
+		return .Bubble
+	}
+	return write_json_any(e, v)
+}
+
 @(private)
 complete :: proc(e: ^Exec, v: Value, t: Type_Ref, node: ^Pnode) -> Res {
 	if !charge(e.c, .Projected, 1) {
@@ -695,7 +705,7 @@ complete :: proc(e: ^Exec, v: Value, t: Type_Ref, node: ^Pnode) -> Res {
 			}
 		}
 	} else {
-		r := write_leaf(e, node, inner.name, v)
+		r := node.named_kind == .JSON_Object ? write_json_object(e, v) : write_leaf(e, node, inner.name, v)
 		if r == .Terminal {
 			return .Terminal
 		}

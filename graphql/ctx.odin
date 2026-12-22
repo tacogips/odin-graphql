@@ -1,6 +1,14 @@
 package graphql
 
 import "core:mem"
+import "internal"
+
+// Arena block size, and the size from which an allocation is made out-of-band
+// (a separate caller allocation). Neither is an alignment.
+@(private)
+REQUEST_BLOCK_SIZE :: 16 * 1024
+@(private)
+REQUEST_OUT_BAND_SIZE :: 64
 
 // Request arena: a dynamic arena over the caller's allocator that records
 // allocation failure in a sticky flag so deep helpers can bail out without
@@ -39,12 +47,18 @@ req_arena_proc :: proc(
 req_arena_init :: proc(r: ^Req_Arena, backing: mem.Allocator) {
 	r^ = {}
 	r.backing = backing
-	mem.dynamic_arena_init(&r.arena, backing, backing, 16 * 1024, 64)
+	mem.dynamic_arena_init(
+		&r.arena,
+		block_allocator = backing,
+		array_allocator = backing,
+		block_size = REQUEST_BLOCK_SIZE,
+		out_band_size = REQUEST_OUT_BAND_SIZE,
+	)
 }
 
 @(private)
 req_arena_destroy :: proc(r: ^Req_Arena) {
-	mem.dynamic_arena_destroy(&r.arena)
+	internal.release_dynamic_arena(&r.arena)
 }
 
 @(private)

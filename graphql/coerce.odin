@@ -177,7 +177,7 @@ coerce_value :: proc(c: ^Ctx, srv: ^Server, v: Value, t: Type_Ref, json_mode: bo
 	}
 	switch inner.name {
 	case "Int":
-		if v.kind == .Int && v.i >= -2147483648 && v.i <= 2147483647 {
+		if v.kind == .Int && v.i >= i64(min(i32)) && v.i <= i64(max(i32)) {
 			return v, true
 		}
 		return {}, fail(c, .Coercion)

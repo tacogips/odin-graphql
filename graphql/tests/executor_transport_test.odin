@@ -54,6 +54,7 @@ transport_executor_owned_response_cleanup :: proc(t: ^testing.T) {
  defer rig_close(&r)
  track: mem.Tracking_Allocator
  mem.tracking_allocator_init(&track, context.allocator)
+ track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
  defer mem.tracking_allocator_destroy(&track)
  allocator := mem.tracking_allocator(&track)
  cc: Cleanup_Context
@@ -68,6 +69,7 @@ transport_executor_owned_response_cleanup :: proc(t: ^testing.T) {
   testing.expectf(t, serve_err == c.serve_error, "%s: serve error %v", c.name, serve_err)
   testing.expectf(t, cc.calls == 1, "%s: executor calls %d", c.name, cc.calls)
   testing.expectf(t, len(track.allocation_map) == 0, "%s: leaked allocations", c.name)
+  testing.expectf(t, len(track.bad_free_array) == 0, "%s: bad frees", c.name)
   if c.check_internal_reply {
    reply := make([dynamic]byte, context.temp_allocator)
    chunk: [2048]byte
@@ -106,6 +108,7 @@ transport_executor_admission_and_terminal_error :: proc(t: ^testing.T) {
  limits.response_bytes = 512
  track: mem.Tracking_Allocator
  mem.tracking_allocator_init(&track, context.allocator)
+ track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
  defer mem.tracking_allocator_destroy(&track)
  allocator := mem.tracking_allocator(&track)
  o: Executor_Observation
@@ -152,6 +155,8 @@ transport_executor_admission_and_terminal_error :: proc(t: ^testing.T) {
   } else {
    testing.expectf(t, serr == .None, "%s: serve error %v", c.name, serr)
   }
+  testing.expectf(t, len(track.allocation_map) == 0, "%s: leaked allocations", c.name)
+  testing.expectf(t, len(track.bad_free_array) == 0, "%s: bad frees", c.name)
   net.close(client)
  }
 }

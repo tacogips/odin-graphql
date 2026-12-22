@@ -169,7 +169,11 @@ single_allocator_denial_and_release :: proc(t: ^testing.T) {
   fa := Fail_Alloc{backing = mem.tracking_allocator(&track), left = n}
   a := mem.Allocator{procedure = fail_alloc_proc, data = &fa}
   resp, err := gql.execute_single_json(&f.server, &principal_token, transmute([]byte)body, gql.default_limits(), a)
+  testing.expect_value(t, fa.failed, err != .None)
   if err == .None {
+   testing.expect_value(t, len(track.allocation_map), 1)
+   _, live := track.allocation_map[raw_data(resp.body)]
+   testing.expect(t, live)
    testing.expect_value(t, resp.outcome, gql.Outcome.Rejected)
    testing.expect_value(t, resp.code, gql.Error_Code.Validation)
    testing.expect_value(t, string(resp.body), rejected("VALIDATION"))
@@ -182,6 +186,7 @@ single_allocator_denial_and_release :: proc(t: ^testing.T) {
   testing.expect_value(t, len(f.host.calls), 0)
   testing.expect_value(t, f.host.counter, i64(0))
   testing.expect_value(t, len(track.allocation_map), 0)
+  testing.expect_value(t, len(track.bad_free_array), 0)
   host_reset(&f.host)
   if !fa.failed {completed = true; break}
  }

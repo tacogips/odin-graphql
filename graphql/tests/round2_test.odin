@@ -119,6 +119,7 @@ reuse_peak :: proc(t: ^testing.T, f: ^Fixture, copies: int) -> int {
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 	a := mem.tracking_allocator(&track)
 	resp, err := gql.execute_json(&f.server, &principal_token, transmute([]byte)strings.to_string(sb), gql.default_limits(), a)
@@ -126,6 +127,7 @@ reuse_peak :: proc(t: ^testing.T, f: ^Fixture, copies: int) -> int {
 	testing.expect_value(t, resp.outcome, gql.Outcome.Data)
 	gql.destroy_response(&resp, a)
 	testing.expectf(t, len(track.allocation_map) == 0, "%d leaked allocations", len(track.allocation_map))
+	testing.expect_value(t, len(track.bad_free_array), 0)
 	return int(track.peak_memory_allocated)
 }
 
@@ -419,6 +421,7 @@ mount_allocation_failure_sweep :: proc(t: ^testing.T) {
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 
 	failures := 0
@@ -433,16 +436,18 @@ mount_allocation_failure_sweep :: proc(t: ^testing.T) {
 			procedure = fail_alloc_proc,
 			data      = &fa,
 		}
-		_, err := gql.mount({types = types[:], queries = roots[:]}, mount_allow, nil, gql.default_limits())
+		server, err := gql.mount({types = types[:], queries = roots[:]}, mount_allow, nil, gql.default_limits())
 		context.allocator = saved
+		testing.expect_value(t, fa.failed, err != .None)
 		if err != .None {
-			testing.expect(t, fa.failed)
 			failures += 1
 			testing.expectf(t, err == .Out_Of_Memory, "n=%d: got %v, want Out_Of_Memory", n, err)
+			testing.expect(t, server.authorize == nil)
 		} else {
-			testing.expectf(t, err == .None, "n=%d: got %v, want None", n, err)
+			testing.expect(t, server.authorize != nil)
 		}
 		testing.expectf(t, len(track.allocation_map) == 0, "n=%d: %d leaked allocations", n, len(track.allocation_map))
+		testing.expect_value(t, len(track.bad_free_array), 0)
 		if !fa.failed {
 			completed = true
 			break
@@ -482,6 +487,7 @@ transport_allocation_failure_sweep :: proc(t: ^testing.T) {
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 
 	request := post(`{"query":"{ item { id } }"}`)
@@ -509,9 +515,10 @@ transport_allocation_failure_sweep :: proc(t: ^testing.T) {
 			append(&buf, ..chunk[:count])
 		}
 		net.close(client)
-		_, body := split_reply(t, string(buf[:]))
+		head, body := split_reply(t, string(buf[:]))
+		expect_status_line(t, head, status)
+		testing.expect_value(t, fa.failed, serr != .None)
 		if serr != .None {
-			testing.expect(t, fa.failed)
 			failures += 1
 			// Even when the request allocator is exhausted the reply is a
 			// complete, valid 500 with the fixed INTERNAL body.
@@ -522,6 +529,7 @@ transport_allocation_failure_sweep :: proc(t: ^testing.T) {
 			testing.expectf(t, body == `{"data":{"item":{"id":"7"}}}`, "n=%d: body %q", n, body)
 		}
 		testing.expectf(t, len(track.allocation_map) == 0, "n=%d: %d leaked allocations", n, len(track.allocation_map))
+		testing.expect_value(t, len(track.bad_free_array), 0)
 		if !fa.failed {
 			completed = true
 			break

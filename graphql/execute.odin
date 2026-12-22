@@ -1,7 +1,7 @@
 package graphql
 
+import "core:math"
 import "core:mem"
-
 import "core:slice"
 import "core:strconv"
 import "core:unicode/utf8"
@@ -39,6 +39,8 @@ validate_limits :: proc(l: Limits) -> Config_Error {
 
 // Executes one JSON request. `body` and `principal` are borrowed. The returned
 // response is owned by the caller and must be released with destroy_response.
+// Request scratch is released by freeing only: once release starts, nothing is
+// allocated or resized through `allocator`.
 execute_json :: proc(
 	server: ^Server,
 	principal: rawptr,
@@ -55,6 +57,7 @@ execute_json :: proc(
 // Executes only an operation with one included root occurrence and no aliases,
 // including aliases in skipped selections and reachable fragments. Mutation
 // response size failures can occur after effects; bound or preflight output.
+// Response ownership and scratch release are as for execute_json.
 execute_single_json :: proc(server: ^Server, principal: rawptr, body: []byte, limits: Limits, allocator := context.allocator) -> (Response, Exec_Error) {
 	return execute_json_policy(server, principal, body, limits, allocator, true)
 }
@@ -330,15 +333,15 @@ check_fragments :: proc(c: ^Ctx, srv: ^Server, doc: ^Ast_Doc) -> bool {
 		}
 	}
 	// Iterative three-colour DFS over every fragment, reachable or not.
-	color := make([]u8, n)
+	color := make([]Visit, n)
 	if len(color) != n {return fail(c, .Internal)}
 	stack_node := make([dynamic]int)
 	stack_edge := make([dynamic]int)
 	for root in 0 ..< n {
-		if color[root] != 0 {
+		if color[root] != .Unseen {
 			continue
 		}
-		color[root] = 1
+		color[root] = .Visiting
 		append(&stack_node, root)
 		append(&stack_edge, 0)
 		for len(stack_node) > 0 {
@@ -351,16 +354,16 @@ check_fragments :: proc(c: ^Ctx, srv: ^Server, doc: ^Ast_Doc) -> bool {
 			if ei < len(edges[node]) {
 				stack_edge[top] += 1
 				next := edges[node][ei]
-				if color[next] == 1 {
+				if color[next] == .Visiting {
 					return fail(c, .Validation)
 				}
-				if color[next] == 0 {
-					color[next] = 1
+				if color[next] == .Unseen {
+					color[next] = .Visiting
 					append(&stack_node, next)
 					append(&stack_edge, 0)
 				}
 			} else {
-				color[node] = 2
+				color[node] = .Done
 				pop(&stack_node)
 				pop(&stack_edge)
 			}
@@ -505,7 +508,7 @@ write_json_any :: proc(e: ^Exec, v: Value) -> Res {
 	case .Bool: return leaf_res(e, out_put(&e.o, v.b ? "true" : "false"))
 	case .Int: return leaf_res(e, out_int(&e.o, v.i))
 	case .Float:
-		if v.f != v.f || v.f - v.f != 0 {
+		if math.is_nan(v.f) || math.is_inf(v.f) {
 			return Res.Bubble
 		}
 		return leaf_res(e, out_float(&e.o, v.f))
@@ -576,14 +579,14 @@ write_leaf :: proc(e: ^Exec, node: ^Pnode, name: string, v: Value) -> Res {
 	}
 	switch name {
 	case "Int":
-		if v.kind == .Int && v.i >= -2147483648 && v.i <= 2147483647 {
+		if v.kind == .Int && v.i >= i64(min(i32)) && v.i <= i64(max(i32)) {
 			return leaf_res(e, out_int(&e.o, v.i))
 		}
 	case "Float":
 		if v.kind == .Int {
 			return leaf_res(e, out_float(&e.o, f64(v.i)))
 		}
-		if v.kind == .Float && v.f == v.f && v.f - v.f == 0 {
+		if v.kind == .Float && !math.is_nan(v.f) && !math.is_inf(v.f) {
 			return leaf_res(e, out_float(&e.o, v.f))
 		}
 	case "String":
@@ -733,6 +736,7 @@ exec_root :: proc(e: ^Exec, node: ^Pnode, kind: Op_Kind, first: bool) -> Res {
 		return .Terminal
 	}
 	v, rerr := call_resolve(e.c, e.srv, e.principal, root, kind, node.field, node.rargs)
+	if e.c.arena.oom {return .Terminal}
 	if rerr != .None && is_nn(node.ftype) {
 		// The whole data section becomes null: write nothing for this root so a
 		// near-full buffer cannot replace the resolver failure.

@@ -375,6 +375,7 @@ sweep_oom :: proc(t: ^testing.T, f: ^Fixture, body: string, loc := #caller_locat
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 
 	failures := 0
@@ -390,7 +391,11 @@ sweep_oom :: proc(t: ^testing.T, f: ^Fixture, body: string, loc := #caller_locat
 		}
 		resp, err := gql.execute_json(&f.server, &principal_token, transmute([]byte)body, gql.default_limits(), a)
 		host_reset(&f.host)
+		testing.expect_value(t, fa.failed, err != .None, loc = loc)
 		if err == .None {
+			testing.expect_value(t, len(track.allocation_map), 1, loc = loc)
+			_, live := track.allocation_map[raw_data(resp.body)]
+			testing.expect(t, live, loc = loc)
 			testing.expectf(t, string(resp.body) == want, "n=%d: wrong body %s", n, string(resp.body), loc = loc)
 			gql.destroy_response(&resp, a)
 		} else {
@@ -399,6 +404,7 @@ sweep_oom :: proc(t: ^testing.T, f: ^Fixture, body: string, loc := #caller_locat
 			testing.expect(t, resp.body == nil, loc = loc)
 		}
 		testing.expectf(t, len(track.allocation_map) == 0, "n=%d: %d leaked allocations", n, len(track.allocation_map), loc = loc)
+		testing.expect_value(t, len(track.bad_free_array), 0, loc = loc)
 		if !fa.failed {
 			completed = true
 			break

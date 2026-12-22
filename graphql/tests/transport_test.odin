@@ -286,9 +286,11 @@ allocator_failure_sweep :: proc(t: ^testing.T) {
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 
 	failures := 0
+	completed := false
 	for n in 0 ..< 400 {
 		fa := Fail_Alloc {
 			backing = mem.tracking_allocator(&track),
@@ -299,7 +301,11 @@ allocator_failure_sweep :: proc(t: ^testing.T) {
 			data      = &fa,
 		}
 		resp, err := gql.execute_json(&f.server, &principal_token, transmute([]byte)body, gql.default_limits(), a)
+		testing.expect_value(t, fa.failed, err != .None)
 		if err == .None {
+			testing.expect_value(t, len(track.allocation_map), 1)
+			_, live := track.allocation_map[raw_data(resp.body)]
+			testing.expect(t, live)
 			testing.expectf(t, string(resp.body) == want, "n=%d: wrong body %s", n, string(resp.body))
 			gql.destroy_response(&resp, a)
 		} else {
@@ -308,9 +314,12 @@ allocator_failure_sweep :: proc(t: ^testing.T) {
 			testing.expect(t, resp.body == nil)
 		}
 		testing.expectf(t, len(track.allocation_map) == 0, "n=%d: %d leaked allocations", n, len(track.allocation_map))
+		testing.expect_value(t, len(track.bad_free_array), 0)
 		if !fa.failed {
+			completed = true
 			break
 		}
 	}
 	testing.expect(t, failures > 0)
+	testing.expect(t, completed, "sweep did not reach a failure-free run")
 }

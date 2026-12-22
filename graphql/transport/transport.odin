@@ -4,6 +4,7 @@
 package transport
 
 import gql ".."
+import "../internal"
 import "core:mem"
 import "core:net"
 import "core:strconv"
@@ -319,7 +320,9 @@ execute_standard :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limit
 }
 
 // Accepts one connection, serves at most one request and closes it. Returns
-// the HTTP status written (0 when nothing was written).
+// the HTTP status written (0 when nothing was written). Transport and request
+// scratch are released by freeing only: once release starts, nothing is
+// allocated or resized through `allocator`.
 serve_one :: proc(
 	listener: net.TCP_Socket,
 	server: ^gql.Server,
@@ -338,6 +341,8 @@ serve_one :: proc(
 }
 
 // Serves one request using a borrowed, synchronous executor and context.
+// Transport scratch is released by freeing only, as for serve_one. The
+// executor is responsible for its own allocations.
 serve_one_with_executor :: proc(
 	listener: net.TCP_Socket,
 	execute: Execute_Proc,
@@ -398,11 +403,11 @@ serve_connection :: proc(
 	err: Serve_Error,
 ) {
 	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, allocator, allocator)
-	defer mem.dynamic_arena_destroy(&arena)
+	mem.dynamic_arena_init(&arena, block_allocator = allocator, array_allocator = allocator)
+	defer internal.release_dynamic_arena(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
 
-	reply :: proc(client: net.TCP_Socket, rej: Reject, _: mem.Allocator) -> (int, Serve_Error) {
+	reply :: proc(client: net.TCP_Socket, rej: Reject) -> (int, Serve_Error) {
 		reject_response(client, rej)
 		if rej.oom {
 			return rej.status, Serve_Error.Out_Of_Memory
@@ -416,7 +421,7 @@ serve_connection :: proc(
 	end := -1
 	for end < 0 {
 		if filled == len(buf) {
-			return reply(client, bad_request(), allocator)
+			return reply(client, bad_request())
 		}
 		when RECV_OBSERVER_ENABLED {
 			if filled > 0 && recv_observer != nil {
@@ -426,7 +431,7 @@ serve_connection :: proc(
 		n, rerr := net.recv_tcp(client, buf[filled:])
 		if rerr != nil || n <= 0 {
 			if filled > 0 {
-				return reply(client, bad_request(), allocator)
+				return reply(client, bad_request())
 			}
 			return 0, .Io
 		}
@@ -440,35 +445,35 @@ serve_connection :: proc(
 	block := string(buf[:end])
 	head, rej, ok := parse_head(block, scratch)
 	if !ok {
-		return reply(client, rej, allocator)
+		return reply(client, rej)
 	}
 	leftover := buf[end + 4:filled]
 
 	// 2-4. Target, method, media type.
 	if head.target != "/graphql" {
-		return reply(client, Reject{status = 404, code = .Bad_Request}, allocator)
+		return reply(client, Reject{status = 404, code = .Bad_Request})
 	}
 	if head.method != "POST" {
-		return reply(client, Reject{status = 405, code = .Bad_Request, allow = true}, allocator)
+		return reply(client, Reject{status = 405, code = .Bad_Request, allow = true})
 	}
 	if !head.has_ctype || !content_type_ok(head.content_type) {
-		return reply(client, Reject{status = 415, code = .Bad_Request}, allocator)
+		return reply(client, Reject{status = 415, code = .Bad_Request})
 	}
 	// 5. Body size before allocation.
 	if !gql.budget_can_charge(u64(limits.body_bytes), 0, head.content_length) {
-		return reply(client, Reject{status = 413, code = .Resource_Limit, limit = .Body_Bytes}, allocator)
+		return reply(client, Reject{status = 413, code = .Resource_Limit, limit = .Body_Bytes})
 	}
 	// 6. Identity before the body is read.
 	principal, iok := identify(identify_ctx, head.headers, scratch)
 	if !iok {
-		return reply(client, Reject{status = 401, code = .Unauthenticated}, allocator)
+		return reply(client, Reject{status = 401, code = .Unauthenticated})
 	}
 	// 7. Exact Content-Length bytes; surplus (pipelined) bytes are ignored.
 	want := int(head.content_length)
 	// An empty body is never a valid request. Both entry points answer 400
 	// BAD_REQUEST (the reply execute_json gives) without calling the executor.
 	if want == 0 {
-		return reply(client, bad_request(), allocator)
+		return reply(client, bad_request())
 	}
 	body, merr := make([]byte, want, allocator)
 	if merr != nil {
@@ -486,7 +491,7 @@ serve_connection :: proc(
 		}
 		n, rerr := net.recv_tcp(client, body[got:])
 		if rerr != nil || n <= 0 {
-			return reply(client, bad_request(), allocator)
+			return reply(client, bad_request())
 		}
 		got += n
 	}

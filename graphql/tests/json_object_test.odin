@@ -703,6 +703,7 @@ object_scalar_allocation_failures :: proc(t: ^testing.T) {
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 	completed := false
 	for n in 0 ..< 5000 {
@@ -713,11 +714,15 @@ object_scalar_allocation_failures :: proc(t: ^testing.T) {
 			context.allocator = {procedure = fail_alloc_proc, data = &fa}
 			server, err = gql.mount(obj_schema(), obj_authorize, &h, gql.default_limits())
 		}
+		testing.expect_value(t, fa.failed, err != .None)
 		if err != .None {
 			testing.expect_value(t, err, gql.Config_Error.Out_Of_Memory)
 			testing.expect(t, server.authorize == nil)
+		} else {
+			testing.expect(t, server.authorize != nil)
 		}
 		testing.expectf(t, len(track.allocation_map) == 0, "mount n=%d: %d leaked allocations", n, len(track.allocation_map))
+		testing.expect_value(t, len(track.bad_free_array), 0)
 		if !fa.failed {
 			completed = true
 			break
@@ -736,6 +741,7 @@ object_scalar_loopback_allocation_failures :: proc(t: ^testing.T) {
 	defer rig_close(&r)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
 	defer mem.tracking_allocator_destroy(&track)
 	request := post(OBJ_REGISTRY)
 	completed := false
@@ -745,18 +751,25 @@ object_scalar_loopback_allocation_failures :: proc(t: ^testing.T) {
 		testing.expect(t, derr == nil)
 		if derr != nil {return}
 		net.send_tcp(client, transmute([]byte)request)
-		status, _ := transport.serve_one(r.listener, &f.server, identify, &r.identity, gql.default_limits(), {procedure = fail_alloc_proc, data = &fa})
+		status, serr := transport.serve_one(r.listener, &f.server, identify, &r.identity, gql.default_limits(), {procedure = fail_alloc_proc, data = &fa})
 		testing.expectf(t, len(track.allocation_map) == 0, "n=%d: %d leaked allocations", n, len(track.allocation_map))
-		if !fa.failed {
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		reply := make([dynamic]byte, context.temp_allocator)
+		chunk: [2048]byte
+		for {
+			got, recv_err := net.recv_tcp(client, chunk[:])
+			if recv_err != nil || got <= 0 {break}
+			append(&reply, ..chunk[:got])
+		}
+		head, body := split_reply(t, string(reply[:]))
+		expect_status_line(t, head, status)
+		testing.expect_value(t, fa.failed, serr != .None)
+		if fa.failed {
+			testing.expect_value(t, status, 500)
+			testing.expect_value(t, serr, transport.Serve_Error.Out_Of_Memory)
+			testing.expect_value(t, body, rejected("INTERNAL"))
+		} else {
 			testing.expect_value(t, status, 200)
-			reply := make([dynamic]byte, context.temp_allocator)
-			chunk: [2048]byte
-			for {
-				got, recv_err := net.recv_tcp(client, chunk[:])
-				if recv_err != nil || got <= 0 {break}
-				append(&reply, ..chunk[:got])
-			}
-			_, body := split_reply(t, string(reply[:]))
 			testing.expect_value(t, body, OBJ_REGISTRY_REPLY)
 			completed = true
 		}

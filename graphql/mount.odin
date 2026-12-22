@@ -3,7 +3,8 @@ package graphql
 // Schema validation and server construction.
 
 // Borrows `schema`, `host` and the callbacks until the last execute_json call.
-// Validation scratch memory is released before returning.
+// Validation scratch memory is released before returning. Releasing it only
+// frees: it never allocates or resizes through context.allocator.
 mount :: proc(schema: Schema, authorize: Authorize_Proc, host: rawptr, limits: Limits) -> (srv: Server, err: Config_Error) {
 	if validate_limits(limits) != .None {
 		return {}, .Invalid_Limits
@@ -301,15 +302,15 @@ validate_schema :: proc(srv: ^Server, ra: ^Req_Arena) -> Config_Error {
 	// Cycles among input types come first: an expanding default cycle must be
 	// rejected before any default is coerced, or coercion would recurse into it.
 	n := len(s.types)
-	for mode in 0 ..< 2 {
-		color := make([]u8, n)
+	for cycle in Input_Cycle_Kind {
+		color := make([]Visit, n)
 		if len(color) != n || ra.oom {
 			return .Out_Of_Memory
 		}
 		for i in 0 ..< n {
-			if s.types[i].kind == .Input_Object && color[i] == 0 {
-				if input_cycle(s, i, mode, color, srv.limits.depth) {
-					if mode == 0 {
+			if s.types[i].kind == .Input_Object && color[i] == .Unseen {
+				if input_cycle(s, i, cycle, color, srv.limits.depth) {
+					if cycle == .Required {
 						return .Input_Cycle
 					}
 					return .Bad_Default
@@ -336,13 +337,27 @@ validate_schema :: proc(srv: ^Server, ra: ^Req_Arena) -> Config_Error {
 	return .None
 }
 
-// mode 0: impossible required cycles; mode 1: expanding default cycles.
+// Depth-first search state. The zero value means unseen.
 @(private)
-input_cycle :: proc(s: ^Schema, idx: int, mode: int, color: []u8, max_depth: int) -> bool {
-	color[idx] = 1
+Visit :: enum u8 {
+	Unseen,
+	Visiting,
+	Done,
+}
+
+// Checked in declaration order.
+@(private)
+Input_Cycle_Kind :: enum u8 {
+	Required, // no finite value can satisfy the types
+	Expanding_Default, // applying defaults never terminates
+}
+
+@(private)
+input_cycle :: proc(s: ^Schema, idx: int, cycle: Input_Cycle_Kind, color: []Visit, max_depth: int) -> bool {
+	color[idx] = .Visiting
 	for f in s.types[idx].inputs {
 		follow := false
-		if mode == 0 {
+		if cycle == .Required {
 			follow = len(f.type.wrap) == 1 && f.type.wrap[0] == .Non_Null && !f.has_default
 		} else {
 			follow = f.has_default && default_instantiates(f.default, 1, max_depth)
@@ -352,15 +367,15 @@ input_cycle :: proc(s: ^Schema, idx: int, mode: int, color: []u8, max_depth: int
 		}
 		for j in 0 ..< len(s.types) {
 			if s.types[j].name == f.type.name && s.types[j].kind == .Input_Object {
-				if color[j] == 1 {
+				if color[j] == .Visiting {
 					return true
 				}
-				if color[j] == 0 && input_cycle(s, j, mode, color, max_depth) {
+				if color[j] == .Unseen && input_cycle(s, j, cycle, color, max_depth) {
 					return true
 				}
 			}
 		}
 	}
-	color[idx] = 2
+	color[idx] = .Done
 	return false
 }

@@ -3,6 +3,10 @@ name: raven-quint
 description: Specify transitions in Quint and reproduce ITF divergences in Odin.
 ---
 
+Write, simulate and model check a new or changed model at the design stage, before
+the Odin code. When that part of the code is finished, run its model and replay
+again. The models of the other parts wait for the final `mise run test`.
+
 Write the invariant independently of the implementation. Record the operation and
 all inputs in the post-state, using op = "init" initially. Check with
 `mise exec -- raven-quint check` and `mise run model`. Add typed dispatch callbacks

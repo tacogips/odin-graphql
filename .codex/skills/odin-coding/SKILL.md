@@ -8,4 +8,5 @@ and `mise exec -- odin check replay` for fast feedback. Use `mise run build` for
 linked application. Keep transitions in a package independent of IO. Choose fixed
 integer widths at the FFI boundary and document overflow and allocation ownership.
 Use defer for owned allocations. Borrowed trace rows expire at the end of replay.
-Run `mise run test` before delivery. Report model coverage and proof scope separately.
+While working, run the tests of the changed package. Run the complete `mise run test` once,
+on the final version before a merge or release, as "When to verify" in AGENTS.md describes. Report model coverage and proof scope separately.

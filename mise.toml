@@ -1,7 +1,6 @@
 [tools]
 python = "3.13.18"
 odin = "dev-2026-12"
-java = "temurin-21.0.13.1+2.0.LTS"
 
 [tools."github:quint-co/quint"]
 version = "0.35.0"
@@ -28,19 +27,15 @@ linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
 [tasks."build:raven"]
-depends = ["builds:prepare"]
-run = [
-  "mkdir -p .raven",
-  "odin build vendor/raven/cli -out:.raven/raven",
-  ".raven/raven self-link .raven",
-]
+run = "python -B scripts/build_raven.py prepare"
 
 [tasks."verify:graphql"]
-description = "Audit Lean exports and check GraphQL admission with TLC and Odin replay"
+depends = ["builds:prepare"]
+description = "Audit Lean proofs and check GraphQL models with Veil, Rust and Odin replay"
 run = "python -Bu graphql/verify.py"
 
 [tasks."test:graphql"]
-depends = ["builds:prepare", "build:raven"]
+depends = ["builds:prepare"]
 description = "Exercise the public API, allocation failures and loopback HTTP server"
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
@@ -68,7 +63,8 @@ python -B "$deps" graphql/cmd/example --require graphql --require graphql/transp
 depends = ["verify:packages", "verify:graphql", "test:graphql"]
 
 [tasks."builds:prepare"]
-run = "python -B vendor/raven/cli/build_paths.py --project ."
+depends = ["build:raven"]
+description = "Prepare the checkout's output with the vendored Raven CLI"
 
 [tasks."builds:migrate"]
-run = "python -B vendor/raven/cli/build_paths.py --project . --migrate"
+run = "python -B scripts/build_raven.py migrate"

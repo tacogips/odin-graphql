@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Proof/model verification driver for graphql/ (Lean, Quint, replay, tamper, FFI).
 
-Run from anywhere:  python3 graphql/verify.py [--update-bindings] [--skip NAME ...]
+Build Raven with mise run build:raven first, then run:
+    python3 graphql/verify.py [--update-bindings] [--skip NAME ...]
 
 Every check runs in the foreground, writes its complete output to
 .raven/graphql/logs/<NN>-<name>.log and prints command, exit status and log
@@ -13,10 +14,12 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)  # vendored Raven scripts use CWD-relative .raven paths
@@ -27,6 +30,7 @@ TRACES = os.path.join(RAVEN, "traces")
 TAMPER = os.path.join(TRACES, "tamper")
 LEANDIR = os.path.join(RAVEN, "lean")
 BIN = os.path.join(RAVEN, "bin")
+CLI = os.path.join(ROOT, ".raven", "raven")
 SPEC = "graphql/specs/admission.qnt"
 LEAN_FILE = "graphql/proofs/Budget.lean"
 BINDINGS = "graphql/verify_lean/budget_lean.gen.odin"
@@ -73,6 +77,7 @@ scratch_root = subprocess.run(
     [sys.executable, "-B", "scripts/odin_paths.py"], capture_output=True, text=True, check=True
 ).stdout.strip()
 scratch = tempfile.mkdtemp(prefix="run.", dir=scratch_root)
+trace_scratch = tempfile.mkdtemp(prefix="run.", dir=TRACES)
 ENV = dict(os.environ, TMPDIR=scratch, TMP=scratch, TEMP=scratch)
 # Child processes, including Raven's Python helpers, must use the same Lean
 # release as the compiler. A system elan shim can precede mise on PATH.
@@ -86,12 +91,14 @@ def run(name, cmd, expect=(0,), env=None, cwd=None):
     """Run cmd in the foreground, log everything, return (exit, text)."""
     counter[0] += 1
     log = os.path.join(LOGS, "%02d-%s.log" % (counter[0], name))
-    shown = " ".join(cmd)
+    shown = shlex.join(cmd)
     with open(log, "w") as f:
         f.write("$ %s\n" % shown)
         f.flush()
+        start = time.monotonic()
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env or ENV, cwd=cwd or ROOT)
         f.write(p.stdout)
+        f.write("\n[elapsed %.3fs]" % (time.monotonic() - start))
         f.write("\n[exit %d]\n" % p.returncode)
     ok = p.returncode in expect
     print("%s %-28s exit=%d expected=%s\n    cmd: %s\n    log: %s" % ("PASS" if ok else "FAIL", name, p.returncode, "/".join(map(str, expect)), shown, log))
@@ -126,24 +133,29 @@ def lean_checks():
     ok, _, _ = check("lean-proof", [tool("lean"), "-DwarningAsError=true", LEAN_FILE])
     if not ok:
         return
-    check("lean-axiom-audit", ["python3", "vendor/raven/lean-odin/audit_axioms.py", "axioms", LEAN_FILE])
+    check("lean-axiom-audit", [CLI, "lean", "audit-file", "axioms", LEAN_FILE])
     exports = os.path.join(LEANDIR, "raven_budget.exports.json")
     c_file = os.path.join(LEANDIR, "budget.c")
-    ok, _, _ = check("lean-exports", ["python3", "vendor/raven/lean-odin/audit_axioms.py", "exports", LEAN_FILE, exports])
+    ok, _, _ = check("lean-exports", [CLI, "lean", "audit-file", "exports", LEAN_FILE, exports])
     if not ok:
         return
     ok, _, _ = check("lean-c", [tool("lean"), "-DwarningAsError=true", "-c", c_file, LEAN_FILE])
     if not ok:
         return
     fresh = os.path.join(LEANDIR, "budget_lean.gen.odin")
-    cmd = ["python3", "vendor/raven/lean-odin/bindings.py", c_file, exports, "main", LIB]
+    cmd = [CLI, "lean", "bindings-file", c_file, exports, "main", LIB]
     counter[0] += 1
     log = os.path.join(LOGS, "%02d-lean-bindings.log" % counter[0])
     with open(fresh, "w") as out, open(log, "w") as err:
+        err.write("$ %s\n" % shlex.join(cmd))
+        err.flush()
+        start = time.monotonic()
         p = subprocess.run(cmd, stdout=out, stderr=err, env=ENV, cwd=ROOT)
+        err.write("\n[stdout: %s]\n[elapsed %.3fs]\n[exit %d]\n" %
+                  (fresh, time.monotonic() - start, p.returncode))
     ok = p.returncode == 0
-    print("%s %-28s exit=%d\n    cmd: %s\n    log: %s" % ("PASS" if ok else "FAIL", "lean-bindings", p.returncode, " ".join(cmd), log))
-    record("lean-bindings", ok, " ".join(cmd), p.returncode, log)
+    print("%s %-28s exit=%d\n    cmd: %s\n    log: %s" % ("PASS" if ok else "FAIL", "lean-bindings", p.returncode, shlex.join(cmd), log))
+    record("lean-bindings", ok, shlex.join(cmd), p.returncode, log)
     if not ok:
         return
     new = open(fresh).read()
@@ -188,17 +200,33 @@ def lean_checks():
 
 
 # ---------------------------------------------------------------- Quint
+def verify_safety(prefix, spec, module):
+    ok, _, _ = check(prefix + "-veil", [
+        CLI, "quint", "verify", spec, "--main", module, "--invariant", "safe",
+    ])
+    return ok
+
+
+def refute_witnesses(prefix, spec, module, witnesses):
+    for witness, invariant in witnesses:
+        ok, _, _ = check(prefix + "-refute-" + witness, [
+            CLI, "quint", "refute", spec, invariant, "--main", module,
+        ])
+        if not ok:
+            return False
+    return True
+
+
 def quint_checks():
     q = tool("quint")
     ok, _, _ = check("quint-typecheck", [q, "typecheck", SPEC])
     if not ok:
-        return
+        return False
     check("quint-random-invariant", [q, "run", SPEC, "--backend=rust", "--main=admission", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % ADMISSION_STEPS, "--seed=" + SEED])
-    # Quint emits _apalache-out relative to its working directory.
-    check("quint-verify-tlc", [
-        q, "verify", os.path.abspath(SPEC), "--main=admission", "--backend=tlc",
-        "--invariant=safe", "--max-steps=%d" % ADMISSION_STEPS,
-    ], cwd=RAVEN)
+    if not verify_safety("admission", SPEC, "admission"):
+        return False
+    if not refute_witnesses("admission", SPEC, "admission", WITNESSES):
+        return False
     # Witness invariants are violated by traces of each scenario: exit 1 is expected.
     for scenario, inv in WITNESSES:
         out = os.path.join(TRACES, scenario + ".itf.json")
@@ -216,6 +244,7 @@ def quint_checks():
     for old in glob.glob(os.path.join(TRACES, "random_*.itf.json")):
         os.remove(old)
     check("trace-random", [q, "run", SPEC, "--backend=rust", "--main=admission", "--max-samples=%d" % RANDOM_SAMPLES, "--n-traces=%d" % RANDOM_TRACES, "--max-steps=%d" % ADMISSION_STEPS, "--seed=" + SEED, "--out-itf=" + rand])
+    return True
 
 
 # ---------------------------------------------------------------- single policy
@@ -226,9 +255,13 @@ def single_policy_checks():
         return
     check("single-tests", [q, "test", SINGLE_SPEC, "--main=single_policy"])
     check("single-invariant", [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % SINGLE_STEPS, "--seed=" + SEED])
+    if not verify_safety("single-policy", SINGLE_SPEC, "single_policy"):
+        return
+    if not refute_witnesses("single-policy", SINGLE_SPEC, "single_policy", SINGLE_WITNESSES):
+        return
     paths = []
     # Isolated from the admission traces replayed by replay_checks.
-    single_traces = tempfile.mkdtemp(prefix="single-", dir=scratch)
+    single_traces = tempfile.mkdtemp(prefix="single-", dir=trace_scratch)
     for witness, invariant in SINGLE_WITNESSES:
         path = os.path.join(single_traces, witness + ".itf.json")
         ok, _, log = check("single-trace-" + witness, [q, "run", SINGLE_SPEC, "--backend=rust", "--main=single_policy", "--invariant=" + invariant, "--max-samples=%d" % WITNESS_SAMPLES, "--max-steps=%d" % SINGLE_STEPS, "--seed=" + SEED, "--out-itf=" + path], expect=(1,))
@@ -290,9 +323,11 @@ def witnessed_replay_checks(prefix, lean, spec, module, steps, witnesses, eviden
     main_flag = "--main=" + module
     check(prefix + "-tests", [q, "test", spec, main_flag])
     check(prefix + "-invariant", [q, "run", spec, "--backend=rust", main_flag, "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % steps, "--seed=" + SEED])
-    tlc_dir = tempfile.mkdtemp(prefix=prefix + "-tlc-", dir=scratch)
-    check(prefix + "-tlc", [q, "verify", os.path.abspath(spec), main_flag, "--backend=tlc", "--invariant=safe", "--max-steps=%d" % steps], cwd=tlc_dir)
-    traces_dir = tempfile.mkdtemp(prefix=prefix + "-", dir=scratch)
+    if not verify_safety(prefix, spec, module):
+        return None
+    if not refute_witnesses(prefix, spec, module, witnesses):
+        return None
+    traces_dir = tempfile.mkdtemp(prefix=prefix + "-", dir=trace_scratch)
     paths = {}
     for witness, invariant in witnesses:
         path = os.path.join(traces_dir, witness + ".itf.json")
@@ -411,7 +446,7 @@ HTTP_WITNESSES = {
 def http_dispatch_replay_checks():
     # A fresh directory prevents stale output from turning a failed Quint run
     # into an apparent witness. Quint owns its generated ITF files here.
-    dispatch_dir = tempfile.mkdtemp(prefix="http-dispatch-", dir=scratch)
+    dispatch_dir = tempfile.mkdtemp(prefix="http-dispatch-", dir=trace_scratch)
     spec = os.path.join(dispatch_dir, "http_dispatch.qnt")
     with open(HTTP_SPEC) as f:
         source = f.read()
@@ -422,6 +457,9 @@ def http_dispatch_replay_checks():
     invariants = "".join("  val w_%s = not (%s)\n" % item for item in HTTP_WITNESSES.items())
     with open(spec, "w") as f:
         f.write(source[:end] + invariants + source[end:])
+    if not refute_witnesses("http-dispatch", spec, "http_dispatch",
+                            ((name, "w_" + name) for name in HTTP_WITNESSES)):
+        return
     paths = {}
     for witness in HTTP_WITNESSES:
         path = os.path.join(dispatch_dir, witness + ".itf.json")
@@ -519,7 +557,7 @@ def replay_checks():
     check("lifecycle-unit-tests", [tool("odin"), "test", "graphql/replay", "-out:" + os.path.join(BIN, "lifecycle_test")])
     if not ok:
         return
-    # Single-policy traces live under scratch, so TRACES holds only admission traces.
+    # Admission traces are the only ITF files directly in TRACES.
     traces = sorted(glob.glob(os.path.join(TRACES, "*.itf.json")))
     if len(traces) != len(WITNESSES) + 100:
         record("replay-traces", False, "unexpected trace count in " + TRACES, 1, "")
@@ -552,19 +590,28 @@ def replay_checks():
 
 def main():
     try:
+        ready, out, _ = check("veil-ready", [CLI, "veil", "install", "--check"])
+        if not ready:
+            return 1
+        # The pinned installation already contains the evaluator needed by the
+        # seeded Quint commands that write the existing replay fixtures.
+        ENV["QUINT_HOME"] = next(line.removeprefix("ready ") for line in out.splitlines()
+                                 if line.startswith("ready "))
         check("http-dispatch-proof", [tool("lean"), "-DwarningAsError=true", "graphql/proofs/HttpDispatch.lean"])
         check("http-dispatch-tests", [tool("quint"), "test", HTTP_SPEC, "--main=http_dispatch"])
         # Six transitions reach dispatch, callback completion, and terminal stuttering.
         check("http-dispatch-invariant", [tool("quint"), "run", HTTP_SPEC, "--backend=rust", "--main=http_dispatch", "--invariant=safe", "--max-samples=%d" % SMOKE_SAMPLES, "--max-steps=%d" % DISPATCH_INVARIANT_STEPS, "--seed=" + SEED])
-        http_dispatch_replay_checks()
+        if verify_safety("http-dispatch", HTTP_SPEC, "http_dispatch"):
+            http_dispatch_replay_checks()
         lean_checks()
-        quint_checks()
-        replay_checks()
+        if quint_checks():
+            replay_checks()
         single_policy_checks()
         list_origin_checks()
         json_object_checks()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(trace_scratch, ignore_errors=True)
     print("\n== summary ==")
     bad = 0
     for name, ok, cmd, code, log in results:

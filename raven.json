@@ -73,6 +73,7 @@
   },
   "replays": {
     "graphql/replay/http_dispatch": {
+      "inputs": [],
       "models": [
         "graphql/specs/http_dispatch.qnt"
       ],

@@ -48,6 +48,17 @@ module http_dispatch {
     (phase == "preflight" or phase == "identity" or phase == "body" or phase == "admitted") implies calls == 0,
     calls == 1 implies (auth_calls == 1 and order == List("identity", "execute")),
   }
+  // Seeded witnesses: each is violated by a trace of the named scenario.
+  val w_pending_preflight = not(phase == "preflight")
+  val w_denial = not(op == "identity" and input == "deny")
+  val w_missing_body = not(op == "body" and input == "missing")
+  val w_truncated_body = not(op == "body" and input == "truncated")
+  val w_preflight_rejection = not(op == "preflight" and input == "bad")
+  val w_admission = not(phase == "admitted")
+  val w_callback_rejection = not(op == "finish" and input == "rejection")
+  val w_error = not(op == "finish" and input == "error")
+  val w_success = not(op == "finish" and input == "success")
+
   run preflightTest = init.expect(phase == "preflight" and calls == 0)
   run denialTest = init.then(preflight("ok")).then(identity(false)).then(stutter).expect(status == 401 and calls == 0)
   run missing_bodyTest = init.then(preflight("ok")).then(identity(true)).then(body("missing")).expect(status == 400 and calls == 0)

@@ -171,7 +171,7 @@ theorem nextUsed_matches_step (limit used cost : UInt64) (h : used.toNat ≤ lim
     rw [nextUsed_refused limit used cost hf, step_refused _ _ _ hn]
     exact ⟨rfl, h⟩
 
--- C ABI exports (scalar, consumed through raven-lean bindings.py).
+-- C ABI exports (scalar, consumed through raven lean bindings).
 
 @[export raven_budget_can_charge]
 def exportCanCharge (limit used cost : UInt64) : Bool := canCharge limit used cost

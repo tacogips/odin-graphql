@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "models": {
+    "graphql/specs/admission.qnt": {
+      "steps": 12,
+      "verify": [
+        "safe"
+      ],
+      "refute": [
+        "w_empty_plan",
+        "w_last_denial",
+        "w_exact_exhaustion",
+        "w_ordered_multi",
+        "w_output_abort"
+      ]
+    },
+    "graphql/specs/http_dispatch.qnt": {
+      "steps": 8,
+      "verify": [
+        "safe"
+      ],
+      "refute": [
+        "w_pending_preflight",
+        "w_denial",
+        "w_missing_body",
+        "w_truncated_body",
+        "w_preflight_rejection",
+        "w_admission",
+        "w_callback_rejection",
+        "w_error",
+        "w_success"
+      ]
+    },
+    "graphql/specs/json_object.qnt": {
+      "steps": 3,
+      "verify": [
+        "safe"
+      ],
+      "refute": [
+        "w_success",
+        "w_mismatch",
+        "w_bad_input",
+        "w_bad_output",
+        "w_unmounted"
+      ]
+    },
+    "graphql/specs/list_origin.qnt": {
+      "steps": 7,
+      "verify": [
+        "safe"
+      ],
+      "refute": [
+        "w_explicit_masks_nothing",
+        "w_implicit_wins",
+        "w_skipped_implicit",
+        "w_revalidated",
+        "w_all_skipped",
+        "w_nested_scalar"
+      ]
+    },
+    "graphql/specs/single_policy.qnt": {
+      "steps": 5,
+      "verify": [
+        "safe"
+      ],
+      "refute": [
+        "w_positive",
+        "w_duplicate",
+        "w_skipped_alias",
+        "w_late_invalid"
+      ]
+    }
+  },
+  "replays": {
+    "graphql/replay/http_dispatch": {
+      "models": [
+        "graphql/specs/http_dispatch.qnt"
+      ],
+      "flags": [
+        "-define:GRAPHQL_TRANSPORT_RECV_OBSERVER=true"
+      ]
+    },
+    "graphql/replay/single": {
+      "models": [
+        "graphql/specs/single_policy.qnt"
+      ]
+    }
+  }
+}

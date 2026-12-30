@@ -2,13 +2,17 @@
 
 ## Verification
 
-`mise run test` passed on macOS arm64 with Odin dev-2026-12. Both native
-builds ran 34 tests including injected allocation failures. The loopback
-example returned HTTP 200 and the two serial mutations returned 2 and 3.
-The Lean audit verified 22 theorems and the compiled oracle agreed on
-740 cases. TLC explored 23,794 distinct states (depth 10, queue empty).
-Odin replayed 5 witness traces and 100 randomized traces and rejected all
-three deliberate mutations at the expected steps.
+The Raven migration passed all 54 parts of `mise run --jobs 2 verify:formal`
+on macOS arm64 with Odin dev-2026-12. Veil checked all reachable states in
+the five models, including 23,794 admission states. Odin replayed seeded
+and deterministic traces for each model.
+
+The focused `verify:graphql` driver rejected all nine altered traces at the
+expected steps, replayed the originals successfully, and matched the Lean
+budget exports against Odin and a 128-bit oracle in 740 cases. The three
+lifecycle tests passed with bad-memory failures enabled. The independent
+gate owns the aggregate `mise run test` run. The optimized runtime tests
+require `ODIN_CHECK_RELEASE=1`.
 
 ## Files
 

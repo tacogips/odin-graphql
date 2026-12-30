@@ -4,8 +4,8 @@ Reviewed design, now implemented. Code lives in `types.odin` (bit and
 `list_was_implicit`), `coerce.odin` (three wiring points), `plan.odin`
 (`Pnode.rargs`, `merge_origin`) and `execute.odin` (`call_resolve` reads
 `rargs`). Tests are in `tests/list_origin_test.odin`. Gates are
-`proofs/ListOrigin.lean`, `specs/list_origin.qnt`, `replay/list_origin` and
-`list_origin_checks` in `verify.py`.
+`proofs/ListOrigin.lean`, `specs/list_origin.qnt` and `replay/list_origin` through
+`mise run verify:formal`, with altered-trace controls in `mise run verify:graphql`.
 
 ## Contract
 
@@ -111,17 +111,17 @@ import in the engine or global strict mode. Callback inputs remain borrowed.
    `transport.serve_one` and `serve_one_with_executor` with the strict
    callback. Compare singleton and explicit controls through the resolver,
    including nested substitution. Run both native modes offline.
-5. Extend `graphql/verify.py` additively. Prove wrapper creation, preservation
+5. Run the formal checks through `mise run verify:formal`. Prove wrapper creation, preservation
    under repeated copies and included-path OR in a focused Lean file with
    warnings fatal and no proof gaps. Model fresh, wrap, copy and included
    or skipped equal merges in Quint against independent occurrence history.
-   Require pinned typecheck, seeded witnesses and bounded TLC exhaustion.
+   Require pinned typecheck, seeded witnesses and exhaustive Veil checking.
    Replay strict ITF inputs through mounted public execution and compare
    observations at init and every step. Flip an expected revalidated bit
    and separately change a merge input on trace copies. Require nonzero
    failure at the intended step and clean replay afterward. Lean covers
-   decisions, TLC finite histories and native checks actual wiring.
+   decisions, Veil finite histories and native checks actual wiring.
 6. Preserve all existing gates. Verify stage alone runs
    `git diff --check HEAD` and `mise run --jobs 1 test` with isolated temp
-   storage per AGENTS.md and generated evidence under `.raven`. Record
+   storage per AGENTS.md and generated evidence in Raven’s output directory. Record
    final exits and complete log paths. Incomplete evidence cannot pass.

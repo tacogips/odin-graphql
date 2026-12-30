@@ -145,7 +145,9 @@ terminal_status_matches :: proc(action: Action, status: int) -> bool {
 prepare_request :: proc(path: string) -> bool {
  derr, oerr := q.read_trace(&record_trace, path, context.allocator)
  if derr != nil || oerr != nil { return false }
- record_actions = make([]Action, len(record_trace.states))
+ actions, alloc_err := make([]Action, len(record_trace.states))
+ if alloc_err != nil { return false }
+ record_actions = actions
  record_index = 0
  preflight, identity, body, finish := "ok", "allow", "complete", "success"
  for value, i in record_trace.states {
@@ -190,18 +192,50 @@ compare :: proc(state: ^State, expected: Expected, diffs: ^[dynamic]q.Field_Diff
  return ok
 }
 action_name :: proc(action: Action) -> string { return action.op }
-main :: proc() {
- if len(os.args) != 2 { os.exit(1) }
- if !prepare_request(os.args[1]) {
+
+// Serves one live request for the trace, then replays the trace against it.
+// lifetime: record_trace owns every string of record_actions; both end here.
+replay_trace :: proc(path: string) -> bool {
+ defer {
   delete(record_actions)
+  record_actions = nil
   q.destroy_trace(&record_trace)
-  os.exit(1)
+  record_trace = {}
  }
+ if !prepare_request(path) { fmt.eprintfln("cannot observe a live request for %s", path); return false }
  driver := q.Driver(State, Expected, Action){name = "http-dispatch", decode_action = decode_action, decode_expected = decode_expected, apply_init = apply_init, apply_step = apply_step, compare = compare, action_name = action_name}
- result := q.run_cli(driver)
- delete(record_actions)
- q.destroy_trace(&record_trace)
- os.exit(result)
+ return q.run_suite(q.Suite(State, Expected, Action){driver = driver, traces = {path}}, os.args[0]).failed == 0
+}
+
+// Usage: http_dispatch TRACE...   exit 0 all pass, 1 a trace failed, 2 usage, 3 memory error.
+main :: proc() {
+ os.exit(run_traces())
+}
+
+run_traces :: proc() -> int {
+ if len(os.args) < 2 { fmt.eprintln("usage: http_dispatch TRACE..."); return 2 }
+ track: mem.Tracking_Allocator
+ backing := context.allocator
+ mem.tracking_allocator_init(&track, backing)
+ // lifetime: run_traces owns track until all replay data is released.
+ context.allocator = mem.tracking_allocator(&track)
+ defer {
+  context.allocator = backing
+  mem.tracking_allocator_destroy(&track)
+ }
+ passed := 0
+ for path in os.args[1:] {
+  if !replay_trace(path) { break }
+  passed += 1
+ }
+ if len(track.allocation_map) > 0 || len(track.bad_free_array) > 0 {
+  fmt.eprintfln("memory error: %d leaked allocations, %d bad frees", len(track.allocation_map), len(track.bad_free_array))
+  for _, entry in track.allocation_map { fmt.eprintfln("  leak %d bytes at %v", entry.size, entry.location) }
+  return 3
+ }
+ if passed != len(os.args) - 1 { return 1 }
+ fmt.printfln("Replayed %d traces (http-dispatch) leaks=0 bad_frees=0", passed)
+ return 0
 }
 
 // Callback counts are recorded at entry to the actual transport callbacks.
@@ -324,8 +358,9 @@ observe_live_request :: proc(request: string, observation: ^Live_Observation, ze
  if split <= 0 { return 0, false }
  remainder := request[split:]
  if len(remainder) > len("\r\n\r\n") { remainder = remainder[:PROBE_HEADER_TAIL_LEN] }
- // One whole-struct assignment: no probe state survives from a previous case.
+ // lifetime: the caller owns observation and request through this synchronous probe.
  probe = Probe_State{client = client, observation = observation, remainder = remainder, zero_body = zero_body, truncated = truncated}
+ defer probe = {}
  when transport.RECV_OBSERVER_ENABLED {
   transport.recv_observer = receive_boundary
   defer transport.recv_observer = nil

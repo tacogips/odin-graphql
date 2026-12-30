@@ -73,7 +73,7 @@ the request fixtures and allocator expectations and expanded the mount sweep.
 | F5 | `input_cycle` follows a default only when it builds an input object (`default_instantiates`); `count_nodes_within` and `default_instantiates` are bounded by `limits.depth`. |
 | F6 | `{"data":` and `}` (9 bytes) are reserved in `Exec.o`. Each error's final size is charged when recorded, so the data allowance shrinks and a root that no longer fits (including the closing brace) stops dispatch. A failing non-null root writes nothing, and `}` is skipped when data is null. `out_put`, `out_byte`, body, document and Content-Length checks use `budget_can_charge`. |
 | F7 | `serve_one` returns `Invalid_Config` for a nil server or identify callback. Drain after early refusal was done by the coordinator. |
-| F8 | `execute.odin` checks every `lifecycle_*` result and fails closed with `INTERNAL`. `verify.py` (`_apalache-out/`) is left to the coordinator. |
+| F8 | `execute.odin` checks every `lifecycle_*` result and fails closed with `INTERNAL`. Formal verification integration was assigned to the coordinator. |
 | F9 | Regression tests in `tests/round2_test.odin`; harness gains `boomNN` and `badNN` roots. |
 
 ### Decisions

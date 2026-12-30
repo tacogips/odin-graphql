@@ -17,10 +17,14 @@ Observation :: struct {
 
 Counters :: struct { calls, writes: int }
 
+// lifetime: static, borrowed by the response writer for the length of one request.
+item_fields := [?]gql.Field_Value{{name = "id", value = {kind = .Int, i = 1}}}
+
 resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value, arena: mem.Allocator) -> (gql.Value, gql.Resolver_Error) {
  c := cast(^Counters)host
  c.calls += 1
  if kind == .Mutation { c.writes += 1 }
+ if field == "item" { return gql.v_obj(item_fields[:]), .None }
  return gql.v_int(1), .None
 }
 

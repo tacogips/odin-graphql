@@ -1,7 +1,9 @@
+[env]
+_.path = ["./bin"]
+
 [tools]
 python = "3.13.18"
 odin = "dev-2026-12"
-java = "temurin-21.0.13.1+2.0.LTS"
 
 [tools."github:quint-co/quint"]
 version = "0.35.0"
@@ -28,34 +30,40 @@ linux-arm64 = { asset_pattern = "lean-*-linux_aarch64.tar.zst" }
 windows-x64 = { asset_pattern = "lean-*-windows.tar.zst" }
 
 [tasks."build:raven"]
-depends = ["builds:prepare"]
+description = "Build the pinned Raven to the ignored bin directory"
 run = [
-  "mkdir -p .raven",
-  "odin build vendor/raven/cli -out:.raven/raven",
-  ".raven/raven self-link .raven",
+  "mkdir -p bin",
+  "odin build vendor/raven/cli -o:none -out:bin/raven",
 ]
 
+[tasks."verify:formal"]
+depends = ["build:raven"]
+description = "Check the models, proofs, bindings and replays"
+run = "bin/raven verify --jobs 2"
+
 [tasks."verify:graphql"]
-description = "Audit Lean exports and check GraphQL admission with TLC and Odin replay"
-run = "python -Bu graphql/verify.py"
+depends = ["build:raven"]
+description = "Check that the replays refuse altered traces and that compiled Lean agrees with Odin"
+run = "bin/raven builds run -- python -Bu graphql/verify.py"
 
 [tasks."test:graphql"]
-depends = ["builds:prepare", "build:raven"]
+depends = ["build:raven"]
 description = "Exercise the public API, allocation failures and loopback HTTP server"
-shell = ".raven/raven builds run -- sh -e -c"
+shell = "bin/raven builds run -- sh -e -c"
 run = '''
 set -eu
-mkdir -p .raven
 d="$RAVEN_RUN_DIR"
-for opt in none speed; do
-  odin test graphql/tests -vet -o:"$opt" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/tests-$opt"
-done
-odin build graphql/cmd/example -vet -out:"$d/example"
+odin test graphql/replay -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/lifecycle-tests"
+odin test graphql/tests -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/tests-none"
+if [ "${ODIN_CHECK_RELEASE:-0}" = 1 ]; then
+  odin test graphql/tests -vet -o:speed -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/tests-speed"
+fi
+odin build graphql/cmd/example -vet -o:none -out:"$d/example"
 "$d/example"
 '''
 
 [tasks."verify:packages"]
-depends = ["builds:prepare"]
+depends = ["build:raven"]
 run = """
 set -eu
 deps=.agents/skills/odin-package-design/scripts/deps.py
@@ -65,10 +73,17 @@ python -B "$deps" graphql/cmd/example --require graphql --require graphql/transp
 """
 
 [tasks.test]
-depends = ["verify:packages", "verify:graphql", "test:graphql"]
+depends = ["verify:packages", "verify:formal", "verify:graphql", "test:graphql"]
 
 [tasks."builds:prepare"]
-run = "python -B vendor/raven/cli/build_paths.py --project ."
+depends = ["build:raven"]
+description = "Create the output directory and print it"
+run = "bin/raven home --create"
 
 [tasks."builds:migrate"]
-run = "python -B vendor/raven/cli/build_paths.py --project . --migrate"
+depends = ["build:raven"]
+description = "Migrate old build output and remove the links"
+run = [
+  "bin/raven builds migrate",
+  "bin/raven builds unlink",
+]

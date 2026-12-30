@@ -3,8 +3,8 @@
 Reviewed design against `631cb93`, now implemented. Code lives in `types.odin`,
 `mount.odin`, `coerce.odin` (`opaque_strict`), `plan.odin` and `execute.odin`
 (`write_json_object`). Tests are in `tests/json_object_test.odin`. Gates are
-`proofs/JsonObject.lean`, `specs/json_object.qnt`, `replay/json_object` and
-`json_object_checks` in `verify.py`.
+`proofs/JsonObject.lean`, `specs/json_object.qnt` and `replay/json_object` through
+`mise run verify:formal`, with altered-trace controls in `mise run verify:graphql`.
 This extends [design.md](design.md) and preserves [list-origin.md](list-origin.md).
 The historical wire name is `JSONObject`. The Rust wrapper name
 `WorkflowJsonObject` supplies no alias.
@@ -120,9 +120,9 @@ server or response. Destroy each owned response once with its original allocator
    Map premises to lookup, `types_compatible`, coercion and the borrowed
    argument path. Test those decisions through the public matrix above.
    Treat opaque processing as a premise. Lean does not verify Odin memory or IO.
-5. Extend `verify.py` following the list-origin gates. Require warning-fatal
+5. Use the formal gate and replay controls described in the list-origin design. Require warning-fatal
    gap-free Lean, pinned Quint typecheck, deterministic examples, seeded ITF
-   witnesses and bounded TLC exhaustion. Model init and requests recording
+   witnesses and exhaustive Veil checking. Model init and requests recording
    registration, declared and target names, shape and result case. Witness
    success, mismatch and bad input with zero calls, and bad output after a
    call. Strict external Raven replay must derive actual outcomes, codes and
@@ -130,7 +130,7 @@ server or response. Destroy each owned response once with its original allocator
    Compare all observations at init and each step. Flip only the expected
    call count on a mismatch trace copy. Require nonzero failure at that step
    naming the observation and clean original replay. Minimize real divergences
-   into test fixtures. Keep generated traces and binaries private under `.raven`.
+   into test fixtures. Keep generated traces and binaries private in Raven’s output directory.
 6. Preserve existing proofs, checks, parameter budgets and memory gates.
    Review exhaustive consumers, private helpers, named constants and shared
    branches. Coordinator alone runs the prescribed diff and pin checks and

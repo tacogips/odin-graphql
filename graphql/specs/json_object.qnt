@@ -79,4 +79,9 @@ module json_object {
   run badInputTest = init.then(submit("scalar", "MetadataObject", "MetadataObject", "list", "object")).expect(code == "COERCION" and calls == 0)
   run badOutputTest = init.then(submit("scalar", "JSONObject", "JSONObject", "object", "string")).expect(code == "INTERNAL" and calls == 1)
   run unmountedTest = init.then(submit("omitted", "JSONObject", "JSONObject", "object", "object")).expect(code == "BAD_TYPE_REF" and calls == 0)
+  // One run per seeded witness that no run above reaches.
+  run metadataSuccessTest = init.then(submit("scalar", "MetadataObject", "MetadataObject", "object", "object")).expect(not(w_success))
+  run metadataMismatchTest = init.then(submit("scalar", "MetadataObject", "JSONObject", "object", "object")).expect(not(w_mismatch))
+  run stringInputTest = init.then(submit("scalar", "JSONObject", "JSONObject", "string", "object")).expect(not(w_bad_input))
+  run duplicateOutputTest = init.then(submit("scalar", "JSONObject", "JSONObject", "object", "duplicate")).expect(not(w_bad_output))
 }

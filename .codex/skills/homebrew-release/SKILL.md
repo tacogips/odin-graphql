@@ -5,13 +5,9 @@ description: Prepare, validate, or publish Odin CLI releases through GitHub Rele
 
 # Homebrew formula releases
 
-Use the generated project defaults below. Resolve any sample values or changed
-names from the project's remotes, release configuration and existing formula
-before using them. Keep the source repository and tap checkout distinct.
-
-- Source repository `tacogips/emaki`
-- Tap `tacogips/tap` (GitHub repository `owner/homebrew-tapname` for `owner/tapname`)
-- Default formula and executable `emaki`
+Resolve the source repository, tap and formula from the project's remotes,
+release configuration and existing formula. Keep the source repository and
+tap checkout distinct.
 
 ## Prepare the release
 
@@ -37,9 +33,9 @@ The tap suffixes for macOS are `darwin-arm64` and `darwin-x64`. Include
 `linux-arm64` or `linux-x64` when supported and tested. Odin calls x64 `amd64`.
 Only advertise platforms backed by verified artifacts.
 
-For the starter's Lean-linked `src`, use `mise run build`. The resulting
-`.raven/app` links to `.raven/libraven.dylib` (Linux `.so`) and the pinned Lean
-runtime. Inspect transitive dependencies and runtime search paths with
+Build the executable being released. For a Lean-linked executable, use the
+Raven output directory reported by `raven home --create` to locate generated
+libraries. Inspect transitive dependencies and runtime search paths with
 `otool -L` and `otool -l` on macOS or `readelf -d` on Linux. Supply required
 libraries via declared formula dependencies or redistributable bundled libraries
 in `lib/`. Resolve bundled libraries relative to the installed executable and
@@ -53,38 +49,37 @@ of the source commit.
 
 ## Publish and update the tap
 
-1. Inspect `gh release view <tag> --repo tacogips/emaki`.
+1. Inspect `gh release view <tag> --repo <source-owner>/<source-repo>`.
    For an authorized release, create it at the verified commit if missing and
    upload missing archives. Reuse matching assets. Stop on a conflicting digest
    before replacing any published file. Download the public assets and compare
    their SHA-256 values with the local manifest before updating the live tap.
-2. In the tap checkout update `Formula/emaki.rb`.
+2. In the tap checkout update `Formula/<formula>.rb`.
    Match the tap's class naming, description, homepage and license conventions.
    Set the stable version and select each asset by OS and CPU. Use the exact
    GitHub release URL and SHA-256 for each branch. Restrict unsupported targets.
    Install the staged binary with `bin.install`, install required libraries,
    and add a `test do` block that runs a real command and asserts its output.
-   The starter app prints `11 -> 10` for its clamp example.
 3. Run the following against the candidate tap in a clean Homebrew environment.
    Confirm Homebrew resolves the candidate checkout and the expected version.
    Use the actual formula token if it differs from the default.
 
 ```text
-ruby -c Formula/emaki.rb
-brew audit --strict --formula tacogips/tap/emaki
-brew install tacogips/tap/emaki
-brew test tacogips/tap/emaki
+ruby -c Formula/<formula>.rb
+brew audit --strict --formula <owner>/<tap>/<formula>
+brew install <owner>/<tap>/<formula>
+brew test <owner>/<tap>/<formula>
 ```
 
 4. For an authorized tap publication, commit the reviewed formula change and
    push according to the tap's branch policy. Verify installation from the
-   published tap with `brew tap tacogips/tap` and repeat the
+   published tap with `brew tap <owner>/<tap>` and repeat the
    install and test checks in a fresh environment.
 
 ## Verify tap API metadata
 
 For taps with `update-api-metadata.yml`, wait for the workflow run matching
-the published formula commit. Fetch `api/formula/emaki.json`
+the published formula commit. Fetch `api/formula/<formula>.json`
 from GitHub Raw on the updated tap branch. Require `.versions.stable` to match
 the release version and `.ruby_source_checksum.sha256` to match the SHA-256 of
 the committed formula bytes. Report the release URL, tap commit, verified

@@ -8,8 +8,8 @@ foreign import verified "system:raven_budget"
 foreign verified {
     @(link_name = "raven_initialize_raven_budget") raven_initialize :: proc "c" () -> i32 ---
     @(link_name = "raven_is_initialized_raven_budget") raven_is_initialized :: proc "c" () -> i32 ---
-    @(link_name = "raven_budget_can_charge") c_raven_budget_can_charge :: proc "c" (a0: u64, a1: u64, a2: u64) -> u8 ---
-    @(link_name = "raven_budget_next_used") c_raven_budget_next_used :: proc "c" (a0: u64, a1: u64, a2: u64) -> u64 ---
+    @(private, link_name = "raven_budget_can_charge") c_raven_budget_can_charge :: proc "c" (a0: u64, a1: u64, a2: u64) -> u8 ---
+    @(private, link_name = "raven_budget_next_used") c_raven_budget_next_used :: proc "c" (a0: u64, a1: u64, a2: u64) -> u64 ---
 }
 
 @(private)

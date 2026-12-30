@@ -57,9 +57,8 @@ module admission {
     a_limit' = 0,
   }
 
-  action begin: bool = {
-    nondet rc = 1.to(3).oneOf()
-    nondet lim = 0.to(3).oneOf()
+  // The *_with actions carry the transition. begin, check and dispatch choose their inputs.
+  action begin_with(rc: int, lim: int): bool = {
     all {
       phase == "initial",
       phase' = "checking",
@@ -75,12 +74,13 @@ module admission {
     }
   }
 
-  action check: bool = {
-    nondet key = 0.to(2).oneOf()
-    nondet valid = Set(true, false).oneOf()
-    nondet authorized = Set(true, false).oneOf()
-    nondet included = Set(true, false).oneOf()
-    nondet cost = 0.to(3).oneOf()
+  action begin: bool = {
+    nondet rc = 1.to(3).oneOf()
+    nondet lim = 0.to(3).oneOf()
+    begin_with(rc, lim)
+  }
+
+  action check_with(key: int, valid: bool, authorized: bool, included: bool, cost: int): bool = {
     all {
       phase == "checking",
       cursor < root_count,
@@ -117,6 +117,15 @@ module admission {
     }
   }
 
+  action check: bool = {
+    nondet key = 0.to(2).oneOf()
+    nondet valid = Set(true, false).oneOf()
+    nondet authorized = Set(true, false).oneOf()
+    nondet included = Set(true, false).oneOf()
+    nondet cost = 0.to(3).oneOf()
+    check_with(key, valid, authorized, included, cost)
+  }
+
   action seal: bool = all {
     phase == "checking",
     cursor == root_count,
@@ -132,9 +141,7 @@ module admission {
     setIn(0, true, true, true, 0, false, 0, 0),
   }
 
-  action dispatch: bool = {
-    nondet cost = 0.to(3).oneOf()
-    nondet terminal = Set(true, false).oneOf()
+  action dispatch_with(cost: int, terminal: bool): bool = {
     all {
       phase == "ready" or phase == "running",
       failure == "none",
@@ -155,6 +162,12 @@ module admission {
         failure' = if (terminal) "execution_error" else "none",
       },
     }
+  }
+
+  action dispatch: bool = {
+    nondet cost = 0.to(3).oneOf()
+    nondet terminal = Set(true, false).oneOf()
+    dispatch_with(cost, terminal)
   }
 
   action finish: bool = all {
@@ -210,4 +223,11 @@ module admission {
   val w_exact_exhaustion = not(phase == "finished" and failure == "none" and limit > 0 and used == limit and length(calls) > 0)
   val w_ordered_multi = not(phase == "finished" and failure == "none" and length(planned_keys) >= 2 and calls == planned_keys)
   val w_output_abort = not(phase == "finished" and failure == "execution_error" and length(calls) == 1 and length(planned_keys) >= 2)
+
+  // ---- one run per witness: raven verify replays each trace against the native lifecycle ----
+  run emptyPlanTest = init.then(begin_with(1, 0)).then(check_with(0, true, true, false, 0)).then(seal).then(finish).expect(not(w_empty_plan))
+  run lastDenialTest = init.then(begin_with(2, 3)).then(check_with(0, true, true, true, 1)).then(check_with(1, true, false, true, 1)).expect(not(w_last_denial))
+  run exactExhaustionTest = init.then(begin_with(1, 2)).then(check_with(0, true, true, true, 1)).then(seal).then(dispatch_with(1, false)).then(finish).expect(not(w_exact_exhaustion))
+  run orderedMultiTest = init.then(begin_with(3, 3)).then(check_with(2, true, true, true, 1)).then(check_with(0, true, true, true, 1)).then(check_with(2, true, true, true, 0)).then(seal).then(dispatch_with(0, false)).then(dispatch_with(1, false)).then(finish).expect(not(w_ordered_multi) and calls == List(2, 0))
+  run outputAbortTest = init.then(begin_with(2, 3)).then(check_with(0, true, true, true, 1)).then(check_with(1, true, true, true, 0)).then(seal).then(dispatch_with(0, true)).then(finish).expect(not(w_output_abort))
 }

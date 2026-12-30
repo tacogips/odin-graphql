@@ -104,4 +104,6 @@ module list_origin {
   run explicitFirstTest = init.then(choose("list", "literal", true, true, "single", "variable", true)).then(wrap).then(merge).expect(observed and hist)
   run skippedTest = init.then(choose("single", "literal", false, true, "list", "literal", true)).then(wrap).then(merge).expect(not(observed) and not(hist))
   run revalidatedTest = init.then(choose("single", "nested", true, false, "list", "literal", true)).then(wrap).then(revalidate).then(revalidate).then(merge).expect(observed and copies == 2)
+  run implicitWinsTest = init.then(choose("single", "literal", true, true, "list", "variable", true)).then(wrap).then(merge).expect(not(w_implicit_wins))
+  run skippedImplicitTest = init.then(choose("list", "literal", true, true, "single", "literal", false)).then(wrap).then(merge).expect(not(w_skipped_implicit))
 }

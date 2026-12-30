@@ -1,7 +1,6 @@
-/.raven
+/bin/
 .mise/
 mise.local.toml
-/_apalache-out
 __pycache__/
 *.dSYM/
 *.o
@@ -9,3 +8,4 @@ __pycache__/
 .riela/sessions/
 
 /ODIN-HANDOFF-*.md
+.riela/retention/

@@ -230,7 +230,7 @@ depth_case_sticky_scratch_failure :: proc(t: ^testing.T) {
 	a := mem.Allocator{procedure = fail_alloc_proc, data = &fail}
 	h.caller = a
 	h.fail = &fail
-	body :: `{"query":"{ small required(extend: true) z: small }"}`
+	body: string : `{"query":"{ small required(extend: true) z: small }"}`
 	resp, err := gql.execute_json_with_result_depths(&s, &principal_token, transmute([]byte)body, depth_case_Limits, a)
 	defer gql.destroy_response(&resp, a)
 	testing.expect(t, h.scratch_refused && fail.failed)

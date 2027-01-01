@@ -51,7 +51,7 @@ execute_json :: proc(
 	resp: Response,
 	err: Exec_Error,
 ) {
-	return execute_json_policy(server, principal, body, limits, allocator, false)
+	return execute_json_policy(server, principal, body, limits, allocator, false, nil)
 }
 
 // Executes only an operation with one included root occurrence and no aliases,
@@ -59,11 +59,24 @@ execute_json :: proc(
 // response size failures can occur after effects; bound or preflight output.
 // Response ownership and scratch release are as for execute_json.
 execute_single_json :: proc(server: ^Server, principal: rawptr, body: []byte, limits: Limits, allocator := context.allocator) -> (Response, Exec_Error) {
-	return execute_json_policy(server, principal, body, limits, allocator, true)
+	return execute_json_policy(server, principal, body, limits, allocator, true, nil)
+}
+
+// Executes a JSON request with the mount's result-depth rules. Limits are the
+// request's execution limits. Response ownership and scratch release are as
+// for execute_json.
+execute_json_with_result_depths :: proc(server: ^Result_Depth_Server, principal: rawptr, body: []byte, limits: Limits, allocator := context.allocator) -> (Response, Exec_Error) {
+	return execute_json_policy(&server.server, principal, body, limits, allocator, false, server.rules)
+}
+
+// Applies the mount's result-depth rules with execute_single_json's policy.
+// Response ownership and scratch release are as for execute_json.
+execute_single_json_with_result_depths :: proc(server: ^Result_Depth_Server, principal: rawptr, body: []byte, limits: Limits, allocator := context.allocator) -> (Response, Exec_Error) {
+	return execute_json_policy(&server.server, principal, body, limits, allocator, true, server.rules)
 }
 
 @(private)
-execute_json_policy :: proc(server: ^Server, principal: rawptr, body: []byte, limits: Limits, allocator: mem.Allocator, single: bool) -> (Response, Exec_Error) {
+execute_json_policy :: proc(server: ^Server, principal: rawptr, body: []byte, limits: Limits, allocator: mem.Allocator, single: bool, rules: []Root_Result_Depth) -> (Response, Exec_Error) {
 	if validate_limits(limits) != .None {
 		return {}, .Invalid_Limits
 	}
@@ -73,7 +86,7 @@ execute_json_policy :: proc(server: ^Server, principal: rawptr, body: []byte, li
 	context.allocator = req_arena_allocator(&ra)
 	c: Ctx
 	ctx_init(&c, limits, &ra)
-	r := run_pipeline(&c, server, principal, string(body), single)
+	r := run_pipeline(&c, server, principal, string(body), single, rules)
 	if ra.oom {
 		return {}, .Out_Of_Memory
 	}
@@ -115,6 +128,7 @@ Exec :: struct {
 	c:         ^Ctx,
 	srv:       ^Server,
 	principal: rawptr,
+	rules:     []Root_Result_Depth,
 	o:         Out,
 	errs:      [dynamic]Exec_Err,
 	path:      [dynamic]Path_Seg,
@@ -180,7 +194,7 @@ error_response :: proc(code: Error_Code, limit := Limit_Kind.None, allocator := 
 }
 
 @(private)
-run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string, single: bool) -> Response {
+run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string, single: bool, rules: []Root_Result_Depth) -> Response {
 	env, ok := decode_envelope(c, body)
 	if !ok {
 		return rejected_response(c.code, c.limit, false)
@@ -253,7 +267,7 @@ run_pipeline :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, body: string, sin
 	if failed(c) {
 		return rejected_response(c.code, c.limit, false)
 	}
-	return execute_plan(c, srv, principal, planned[sel], &lc)
+	return execute_plan(c, srv, principal, planned[sel], &lc, rules)
 }
 
 @(private)
@@ -472,8 +486,8 @@ record_error :: proc(e: ^Exec, code: Error_Code) {
 }
 
 @(private)
-inspect_raw :: proc(e: ^Exec, v: Value, depth: int) -> bool {
-	if !within(e.c, .Depth, depth, e.c.limits.depth) || !charge(e.c, .Result_Nodes, 1) {
+inspect_raw :: proc(e: ^Exec, v: Value, depth, ceiling: int) -> bool {
+	if !within(e.c, .Depth, depth, ceiling) || !charge(e.c, .Result_Nodes, 1) {
 		return false
 	}
 	switch v.kind {
@@ -482,7 +496,7 @@ inspect_raw :: proc(e: ^Exec, v: Value, depth: int) -> bool {
 			return false
 		}
 		for it in v.items {
-			if !inspect_raw(e, it, depth + 1) {
+			if !inspect_raw(e, it, depth + 1, ceiling) {
 				return false
 			}
 		}
@@ -491,7 +505,7 @@ inspect_raw :: proc(e: ^Exec, v: Value, depth: int) -> bool {
 			return false
 		}
 		for f in v.fields {
-			if !inspect_raw(e, f.value, depth + 1) {
+			if !inspect_raw(e, f.value, depth + 1, ceiling) {
 				return false
 			}
 		}
@@ -766,18 +780,34 @@ exec_root :: proc(e: ^Exec, node: ^Pnode, kind: Op_Kind, first: bool) -> Res {
 		}
 		return leaf_res(e, out_put(&e.o, "null"))
 	}
-	if !inspect_raw(e, v, 1) {
+	ceiling := e.c.limits.depth
+	if kind == .Query {
+		for rule in e.rules {
+			if rule.field != node.field {
+				continue
+			}
+			if rule.depth >= 1 && rule.depth <= MAX_DEPTH_LIMIT {
+				arg, present := value_get(node.rargs, rule.argument)
+				if present && arg.kind == .Bool && arg.b {
+					ceiling = max(ceiling, rule.depth)
+				}
+			}
+			break
+		}
+	}
+	if !inspect_raw(e, v, 1, ceiling) {
 		return .Terminal
 	}
 	return complete(e, v, node.ftype, node)
 }
 
 @(private)
-execute_plan :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, op: Planned_Op, lc: ^Lifecycle) -> Response {
+execute_plan :: proc(c: ^Ctx, srv: ^Server, principal: rawptr, op: Planned_Op, lc: ^Lifecycle, rules: []Root_Result_Depth) -> Response {
 	e := Exec {
 		c         = c,
 		srv       = srv,
 		principal = principal,
+		rules     = rules,
 		o         = Out{limit = c.limits.response_bytes - DATA_WRAPPER_BYTES},
 	}
 	ex_byte(&e, '{')

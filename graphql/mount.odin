@@ -32,6 +32,47 @@ mount :: proc(schema: Schema, authorize: Authorize_Proc, host: rawptr, limits: L
 	return srv, .None
 }
 
+// Mounts a server and borrows its rules without allocating further validation
+// scratch. Schema and rules, including backing storage, strings and defaults,
+// must remain stable and immutable through the last synchronous use of any
+// copy. Host and callbacks are borrowed for the same lifetime as in mount.
+mount_with_result_depths :: proc(schema: Schema, authorize: Authorize_Proc, host: rawptr, limits: Limits, rules: []Root_Result_Depth) -> (Result_Depth_Server, Config_Error) {
+	srv, err := mount(schema, authorize, host, limits)
+	if err != .None {
+		return {}, err
+	}
+	for rule, i in rules {
+		if rule.depth < 1 || rule.depth > MAX_DEPTH_LIMIT {
+			return {}, .Invalid_Limits
+		}
+		for earlier in rules[:i] {
+			if earlier.field == rule.field {
+				return {}, .Duplicate
+			}
+		}
+		root, found := find_root(&srv.schema, .Query, rule.field)
+		if !found {
+			return {}, .Bad_Name
+		}
+		arg: ^Input_Field
+		for j in 0 ..< len(root.args) {
+			if root.args[j].name == rule.argument {
+				arg = &root.args[j]
+				break
+			}
+		}
+		if arg == nil {
+			return {}, .Bad_Name
+		}
+		result := strip_nn(root.result)
+		input := strip_nn(arg.type)
+		if result.name != "JSON" || len(result.wrap) != 0 || input.name != "Boolean" || len(input.wrap) != 0 {
+			return {}, .Bad_Type_Ref
+		}
+	}
+	return Result_Depth_Server{server = srv, rules = rules}, .None
+}
+
 @(private)
 valid_name :: proc(s: string) -> bool {
 	if len(s) == 0 || !is_name_start(s[0]) {

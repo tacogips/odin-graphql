@@ -20,12 +20,53 @@ written, with the interpretation choices listed under "Decisions and deviations"
 | `parser.odin` | Lexer, parser and private AST. |
 | `coerce.odin` | `Server`, schema lookups, input coercion, variable type compatibility. |
 | `plan.odin` | Static validation of every operation, directives, merging into the plan tree. |
-| `mount.odin` | `mount` and schema validation. |
-| `execute.odin` | `validate_limits`, `execute_json`, fragment graph, authorization, dispatch, projection, output. |
+| `mount.odin` | Server mounting, schema validation and result-depth rule validation. |
+| `execute.odin` | Limits validation, JSON execution policies, fragment graph, authorization, dispatch, projection and output. |
 | `transport/` | Loopback HTTP/1.1 (`listen`, `serve_one`). Imports `graphql` and `core:net` only. |
 | `cmd/example/` | Runnable example: real TCP client and server in one process. |
 | `tests/` | External consumer tests (Cases A to D, TCP framing, allocator-failure sweep). |
 | `proofs/Budget.lean`, `specs/admission.qnt`, `replay/`, `verify_lean/`, `verify.py` | Proof, model, replay, Lean differential check and driver script (written by a helper; see below). |
+
+## Mounted result-depth rules
+
+Use `mount_with_result_depths(schema, authorize, host, limits, rules)` to
+register a slice of `Root_Result_Depth` values. Each entry names a canonical
+Query field returning built-in `JSON` or `JSON!`, an argument on that field
+declared as `Boolean` or `Boolean!`, and a depth from 1 through
+`MAX_DEPTH_LIMIT` (256). Ordinary mount validation runs first. The rule
+checks run in slice order and return `Invalid_Limits` for an out-of-range
+depth, `Duplicate` for a repeated field, `Bad_Name` for a missing Query field
+or argument, and `Bad_Type_Ref` for an incompatible declared type. A failed
+mount returns an empty wrapper. An empty rule slice gives ordinary execution.
+
+Keep the returned `Result_Depth_Server` immutable. The host owns the rule
+slice, schema, backing arrays, strings, defaults, callbacks and host context.
+Keep them valid and their referenced storage stable through the last
+synchronous use of any copy of the mount. Separate mounts can borrow the
+same schema with different rules.
+
+Pass the mount to `execute_json_with_result_depths` or
+`execute_single_json_with_result_depths` for the corresponding execution
+policy. A successful matching Query resolver gets a raw result depth ceiling
+equal to the greater of its registered depth and the supplied execution
+`limits.depth` when its coerced argument is Boolean true. A true default
+can opt in. False, absence and nullable null use the ordinary ceiling.
+Aliases use the canonical field name for matching. Mutations and both
+ordinary executors use the execution depth, including when an ordinary
+executor receives the wrapper's inner `Server`.
+
+Depth starts at 1 for the raw result. Each list item and each object member
+value adds one level. Execution limits still govern request admission and
+all other budgets, including cumulative raw nodes, projected nodes, and
+response bytes. A result depth failure after dispatch returns `Failed` with
+null data and a pathless `RESOURCE_LIMIT` error for `depth`.
+
+To use either rules-aware executor over HTTP, pass a synchronous
+`Execute_Proc` to `transport.serve_one_with_executor` with a pointer to the
+stable mount as the executor context. Forward the principal, complete body,
+execution limits and allocator to the matching executor. For direct calls,
+release the returned response once with `destroy_response` and the same
+allocator. The transport releases it for HTTP calls.
 
 ## Decisions and deviations
 
@@ -42,8 +83,10 @@ written, with the interpretation choices listed under "Decisions and deviations"
   Design text says "source order"; the two differ only when a skipped
   occurrence of a key precedes the first included occurrence of another key.
   Authorization is once per merged root key, not once per textual occurrence.
-- **Recursion.** Walks (parser, planner, completion) recurse, bounded by
-  `limits.depth <= 256` (`MAX_DEPTH_LIMIT`). The fragment cycle check and
+- **Recursion.** Parser and planner recursion use `limits.depth`. Raw result
+  inspection permits at most 256 levels, and its deepest possible call is
+  the rejection at depth 257. The raw walk bounds the value passed to
+  completion and the recursive JSON writer. The fragment cycle check and
   reachability are iterative. The design asked for iterative stacks for
   expansion; the depth cap makes the recursion bounded but it is not iterative.
 - **Depth accounting.** Selection depth increments for fields and for each

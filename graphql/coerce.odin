@@ -16,6 +16,22 @@ Server :: struct {
 	limits:    Limits,
 }
 
+// A raw output depth allowance for a Query field with a true Boolean argument.
+// Depth must be in 1..=MAX_DEPTH_LIMIT.
+Root_Result_Depth :: struct {
+	field:    string,
+	argument: string,
+	depth:    int,
+}
+
+// A frozen mount created by mount_with_result_depths. The host keeps its
+// borrowed rules and schema immutable and their storage stable until the last
+// synchronous use of any copy.
+Result_Depth_Server :: struct {
+	server: Server,
+	rules:  []Root_Result_Depth,
+}
+
 @(private)
 is_builtin_scalar :: proc(name: string) -> bool {
 	switch name {

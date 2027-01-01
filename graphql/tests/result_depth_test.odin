@@ -167,7 +167,8 @@ depth_case_expect :: proc(
 }
 
 depth_case_query :: proc(document: string) -> string {
-	return fmt.tprintf(`{"query":"%s"}`, document)
+	// Callers supply JSON-safe document text. Copy the braces verbatim.
+	return strings.concatenate({`{"query":"`, document, `"}`}, context.temp_allocator)
 }
 
 depth_case_list_wire :: proc(levels: int, leaf := "7") -> string {
@@ -187,7 +188,7 @@ depth_case_chain :: proc(levels: int, leaf: gql.Value, object := false, mixed :=
 }
 
 depth_case_data :: proc(key, wire: string) -> string {
-	return fmt.tprintf(`{"data":{"%s":%s}}`, key, wire)
+	return strings.concatenate({`{"data":{"`, key, `":`, wire, `}}`}, context.temp_allocator)
 }
 
 depth_case_limited :: proc(
@@ -349,6 +350,8 @@ depth_case_mount_precedence :: proc(t: ^testing.T) {
 	default_cycle := [?]gql.Type_Def{
 		{name = "Recursive", kind = .Input_Object, inputs = {{name = "next", type = gql.ty("Recursive"), default = {kind = .Object}, has_default = true}}},
 	}
+	// Use a root whose references resolve in both cycle-only schemas.
+	cycle_queries := [?]gql.Root{depth_case_queries[0]}
 	bad_ref := [?]gql.Root{{"deep", depth_case_optional[:], gql.ty("MissingType"), depth_case_resolve}}
 	bad_default := [?]gql.Root{
 		{"deep", {{name = "extend", type = gql.ty("Boolean"), default = {kind = .Int, i = 7}, has_default = true}}, gql.ty("JSON"), depth_case_resolve},
@@ -361,8 +364,8 @@ depth_case_mount_precedence :: proc(t: ^testing.T) {
 		{{}, depth_case_authorize, depth_case_Limits, .No_Query_Roots},
 		{{queries = bad_ref[:]}, depth_case_authorize, depth_case_Limits, .Bad_Type_Ref},
 		{{queries = bad_default[:]}, depth_case_authorize, depth_case_Limits, .Bad_Default},
-		{{required_cycle[:], depth_case_queries[:], nil}, depth_case_authorize, depth_case_Limits, .Input_Cycle},
-		{{default_cycle[:], depth_case_queries[:], nil}, depth_case_authorize, depth_case_Limits, .Bad_Default},
+		{{required_cycle[:], cycle_queries[:], nil}, depth_case_authorize, depth_case_Limits, .Input_Cycle},
+		{{default_cycle[:], cycle_queries[:], nil}, depth_case_authorize, depth_case_Limits, .Bad_Default},
 	}
 	for c in cases {
 		_, baseline := gql.mount(c.schema, c.auth, &h, c.limits)
@@ -447,10 +450,12 @@ depth_case_exact_raw_depth :: proc(t: ^testing.T) {
 	if !mounted {return}
 	for leaf in ([?]struct{value: gql.Value, wire: string}{{list(), "[]"}, {obj(), "{}"}, {gql.v_null(), "null"}, {{}, "null"}}) {
 		h.value = obj(fv("first", gql.v_int(1)), fv("second", list()), fv("last", depth_case_chain(12, leaf.value, mixed = true)))
-		wire := fmt.tprintf("%s%s%s",
+		wire := strings.concatenate({
 			strings.repeat(`{"v":[`, 5, context.temp_allocator),
-			fmt.tprintf(`{"v":%s}`, leaf.wire), strings.repeat("]}", 5, context.temp_allocator))
-		depth_case_expect(t, &mixed, &h, depth_case_Deep, depth_case_data("deep", fmt.tprintf(`{"first":1,"second":[],"last":%s}`, wire)), on)
+			`{"v":`, leaf.wire, `}`, strings.repeat("]}", 5, context.temp_allocator),
+		}, context.temp_allocator)
+		value_wire := strings.concatenate({`{"first":1,"second":[],"last":`, wire, `}`}, context.temp_allocator)
+		depth_case_expect(t, &mixed, &h, depth_case_Deep, depth_case_data("deep", value_wire), on)
 		h.value = obj(fv("first", gql.v_int(1)), fv("second", list()), fv("last", depth_case_chain(13, leaf.value, mixed = true)))
 		depth_case_limited(t, &mixed, &h, depth_case_Deep, on)
 	}

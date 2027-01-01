@@ -72,7 +72,8 @@ depth_case_fragment_chain :: proc(levels: int) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "{ ...F1 }")
 	for i in 1 ..< levels {
-		fmt.sbprintf(&b, " fragment F%d on Query { ", i)
+		fmt.sbprintf(&b, " fragment F%d", i)
+		strings.write_string(&b, " on Query { ")
 		if i == levels - 1 {
 			strings.write_string(&b, "deep(extend: true)")
 		} else {
@@ -92,15 +93,16 @@ depth_case_input_depth_isolation :: proc(t: ^testing.T) {
 	for level in 12 ..= 13 {
 		wire := depth_case_list_wire(level)
 		deep_wire := depth_case_list_wire(13)
+		echo_wire := strings.concatenate({`{"data":{"deep":`, deep_wire, `,"echo":`, wire, `}}`}, context.temp_allocator)
 		bodies := [?]struct{request, want, events: string}{
-			{fmt.tprintf(`{"query":"query($x: JSON){ deep(extend: true) echo(input: $x) }","variables":{"x":%s}}`, wire),
-			 fmt.tprintf(`{"data":{"deep":%s,"echo":%s}}`, deep_wire, wire), "a:deep:T a:echo:- r:deep:T r:echo:-"},
-			{fmt.tprintf(`{"query":"{ deep(extend: true) }","variables":{"unused":%s}}`, wire),
+			{strings.concatenate({`{"query":"query($x: JSON){ deep(extend: true) echo(input: $x) }","variables":{"x":`, wire, `}}`}, context.temp_allocator),
+			 echo_wire, "a:deep:T a:echo:- r:deep:T r:echo:-"},
+			{strings.concatenate({`{"query":"{ deep(extend: true) }","variables":{"unused":`, wire, `}}`}, context.temp_allocator),
 			 depth_case_data("deep", deep_wire), "a:deep:T r:deep:T"},
-			{fmt.tprintf(`{"query":"{ deep(extend: true) echo(input: %s) }"}`, wire),
-			 fmt.tprintf(`{"data":{"deep":%s,"echo":%s}}`, deep_wire, wire), "a:deep:T a:echo:- r:deep:T r:echo:-"},
-			{fmt.tprintf(`{"query":"query($x: JSON = %s){ deep(extend: true) echo(input: $x) }"}`, wire),
-			 fmt.tprintf(`{"data":{"deep":%s,"echo":%s}}`, deep_wire, wire), "a:deep:T a:echo:- r:deep:T r:echo:-"},
+			{strings.concatenate({`{"query":"{ deep(extend: true) echo(input: `, wire, `) }"}`}, context.temp_allocator),
+			 echo_wire, "a:deep:T a:echo:- r:deep:T r:echo:-"},
+			{strings.concatenate({`{"query":"query($x: JSON = `, wire, `){ deep(extend: true) echo(input: $x) }"}`}, context.temp_allocator),
+			 echo_wire, "a:deep:T a:echo:- r:deep:T r:echo:-"},
 			{depth_case_query(depth_case_fragment_chain(level)),
 			 depth_case_data("deep", deep_wire), "a:deep:T r:deep:T"},
 		}
@@ -115,20 +117,22 @@ depth_case_input_depth_isolation :: proc(t: ^testing.T) {
 		// Set depth = operation plus the tree's selection set plus each child set.
 		open := strings.repeat("child { ", level - 2, context.temp_allocator)
 		close := strings.repeat(" }", level - 2, context.temp_allocator)
-		selection := fmt.tprintf("tree { %sn%s }", open, close)
-		body := depth_case_query(fmt.tprintf("{ deep(extend: true) tree @skip(if: true) { %sn%s } }", open, close))
-		selected := depth_case_query(fmt.tprintf("{ deep(extend: true) %s }", selection))
+		selection := strings.concatenate({"tree { ", open, "n", close, " }"}, context.temp_allocator)
+		body := strings.concatenate({`{"query":"{ deep(extend: true) tree @skip(if: true) { `, open, "n", close, ` } }"}`}, context.temp_allocator)
+		selected := strings.concatenate({`{"query":"{ deep(extend: true) `, selection, ` }"}`}, context.temp_allocator)
 		h.tree = obj(fv("n", gql.v_int(7)))
 		for _ in 0 ..< level - 2 {h.tree = obj(fv("child", h.tree))}
 		if level == 12 {
 			tree_wire := fmt.tprintf("%s%s%s",
 				strings.repeat(`{"child":`, 10, context.temp_allocator), `{"n":7}`, strings.repeat("}", 10, context.temp_allocator))
-			depth_case_expect(t, &s, &h, selected, fmt.tprintf(`{"data":{"deep":%s,"tree":%s}}`, deep_wire, tree_wire),
-				"a:deep:T a:tree:- r:deep:T r:tree:-")
+			want := strings.concatenate({`{"data":{"deep":`, deep_wire, `,"tree":`, tree_wire, `}}`}, context.temp_allocator)
+			depth_case_expect(t, &s, &h, selected, want, "a:deep:T a:tree:- r:deep:T r:tree:-")
 		} else {
 			depth_case_refused(t, &s, &h, selected, .Resource_Limit, .Depth)
 		}
-		unselected := fmt.tprintf(`{"query":"query Main { deep(extend: true) } query Extra { %s }","operationName":"Main"}`, selection)
+		unselected := strings.concatenate({
+			`{"query":"query Main { deep(extend: true) } query Extra { `, selection, ` }","operationName":"Main"}`,
+		}, context.temp_allocator)
 		for request in ([?]string{body, unselected}) {
 			if level == 12 {
 				depth_case_expect(t, &s, &h, request, depth_case_data("deep", deep_wire), "a:deep:T a:tree:- r:deep:T")
@@ -151,8 +155,7 @@ depth_case_input_depth_isolation :: proc(t: ^testing.T) {
 		if !mounted {return}
 		default_body :: `{"query":"{ deep(extend: true) echo }"}`
 		if level == 12 {
-			want := fmt.tprintf(`{"data":{"deep":%s,"echo":%s}}`, deep_wire, wire)
-			depth_case_expect(t, &defaults, &h, default_body, want, "a:deep:T a:echo:- r:deep:T r:echo:-")
+			depth_case_expect(t, &defaults, &h, default_body, echo_wire, "a:deep:T a:echo:- r:deep:T r:echo:-")
 		} else {
 			depth_case_refused(t, &defaults, &h, default_body, .Resource_Limit, .Depth)
 		}
@@ -219,7 +222,7 @@ depth_case_admission_and_source_quotas :: proc(t: ^testing.T) {
 	depth_case_refused(t, &s, &h, depth_case_query("{ deep(extend: true) small @skip(if: true) }"), .Resource_Limit, .Input_Value_Nodes, limits = limits)
 
 	// Both faults are present. Envelope depth precedes malformed GraphQL.
-	first := fmt.tprintf(`{"query":"?","variables":{"unused":%s}}`, depth_case_list_wire(13))
+	first := strings.concatenate({`{"query":"?","variables":{"unused":`, depth_case_list_wire(13), `}}`}, context.temp_allocator)
 	depth_case_refused(t, &s, &h, first, .Resource_Limit, .Depth)
 }
 
@@ -254,11 +257,13 @@ depth_case_root_and_mount_isolation :: proc(t: ^testing.T) {
 	for reverse in ([?]bool{false, true}) {
 		w13, w14 := depth_case_list_wire(13), depth_case_list_wire(14)
 		if reverse {
+			want := strings.concatenate({`{"data":{"other":`, w14, `,"deep":`, w13, `}}`}, context.temp_allocator)
 			depth_case_expect(t, &s, &h, depth_case_query("{ other(extend: true) deep(extend: true) }"),
-				fmt.tprintf(`{"data":{"other":%s,"deep":%s}}`, w14, w13), "a:other:T a:deep:T r:other:T r:deep:T")
+				want, "a:other:T a:deep:T r:other:T r:deep:T")
 		} else {
+			want := strings.concatenate({`{"data":{"deep":`, w13, `,"other":`, w14, `}}`}, context.temp_allocator)
 			depth_case_expect(t, &s, &h, depth_case_query("{ deep(extend: true) other(extend: true) }"),
-				fmt.tprintf(`{"data":{"deep":%s,"other":%s}}`, w13, w14), "a:deep:T a:other:T r:deep:T r:other:T")
+				want, "a:deep:T a:other:T r:deep:T r:other:T")
 		}
 	}
 	// Re-run one result with the other root's deeper shape, without changing its registration.
@@ -270,8 +275,9 @@ depth_case_root_and_mount_isolation :: proc(t: ^testing.T) {
 		`{"query":"query($b: Boolean!) { deep(extend: true) ...F } fragment F on Query { deep(extend: $b) }","variables":{"b":true}}`,
 		depth_case_data("deep", depth_case_list_wire(13)), "a:deep:T r:deep:T")
 	depth_case_refused(t, &s, &h, depth_case_query("{ a: deep(extend: true) a: deep(extend: false) @skip(if: true) }"), .Validation)
+	want := strings.concatenate({`{"data":{"small":1,"deep":`, depth_case_list_wire(13), `}}`}, context.temp_allocator)
 	depth_case_expect(t, &s, &h, depth_case_query("{ deep(extend: true) @skip(if: true) small deep(extend: true) }"),
-		fmt.tprintf(`{"data":{"small":1,"deep":%s}}`, depth_case_list_wire(13)), "a:small:- a:deep:T r:small:- r:deep:T")
+		want, "a:small:- a:deep:T r:small:- r:deep:T")
 	depth_case_expect(t, &s, &h, depth_case_query("{ deep(extend: true) @skip(if: true) }"),
 		`{"data":{}}`, "a:deep:T")
 
@@ -317,10 +323,12 @@ depth_case_opaque_input_isolation :: proc(t: ^testing.T) {
 	if !ok {return}
 	for level in 12 ..= 13 {
 		// The opaque object contributes the first level; its value supplies the rest.
-		wire := fmt.tprintf(`{"v":%s}`, depth_case_list_wire(level - 1))
-		body := fmt.tprintf(`{"query":"query($x: Opaque){ deep(extend: true) echo(input: $x) }","variables":{"x":%s}}`, wire)
+		wire := strings.concatenate({`{"v":`, depth_case_list_wire(level - 1), `}`}, context.temp_allocator)
+		body := strings.concatenate({
+			`{"query":"query($x: Opaque){ deep(extend: true) echo(input: $x) }","variables":{"x":`, wire, `}}`,
+		}, context.temp_allocator)
 		if level == 12 {
-			want := fmt.tprintf(`{"data":{"deep":%s,"echo":%s}}`, depth_case_list_wire(13), wire)
+			want := strings.concatenate({`{"data":{"deep":`, depth_case_list_wire(13), `,"echo":`, wire, `}}`}, context.temp_allocator)
 			depth_case_expect(t, &s, &h, body, want, "a:deep:T a:echo:- r:deep:T r:echo:-")
 		} else {
 			depth_case_refused(t, &s, &h, body, .Resource_Limit, .Depth)

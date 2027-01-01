@@ -21,7 +21,8 @@ depth_case_cumulative_nodes :: proc(t: ^testing.T) {
 	prefix :: "a:deep:T a:deep:T r:deep:T r:deep:T"
 	exact := depth_case_Limits
 	exact.result_nodes, exact.projected_nodes = 262, 262
-	depth_case_expect(t, &s, &h, both, fmt.tprintf(`{"data":{"a":%s,"b":%s}}`, wire, wire), prefix, limits = exact)
+	want := strings.concatenate({`{"data":{"a":`, wire, `,"b":`, wire, `}}`}, context.temp_allocator)
+	depth_case_expect(t, &s, &h, both, want, prefix, limits = exact)
 	for over in ([?]gql.Limit_Kind{.Result_Nodes, .Projected_Nodes}) {
 		limits := exact
 		if over == .Result_Nodes {limits.result_nodes = 261} else {limits.projected_nodes = 261}
@@ -60,7 +61,7 @@ depth_case_raw_width_and_hidden_members :: proc(t: ^testing.T) {
 		}
 		for shape in ([?]struct{value: gql.Value, literal: string}{
 			{gql.v_list(items), fmt.tprintf("[%s]", strings.to_string(list_wire))},
-			{gql.v_obj(fields), fmt.tprintf("{%s}", strings.to_string(wire))},
+			{gql.v_obj(fields), strings.concatenate({"{", strings.to_string(wire), "}"}, context.temp_allocator)},
 		}) {
 			// The wide container is at depth 13, its leaves at depth 14.
 			h.value = depth_case_chain(13, shape.value)
@@ -105,7 +106,8 @@ depth_case_escaped_and_reserved_bytes :: proc(t: ^testing.T) {
 	text := strings.repeat("\x01", 80, context.temp_allocator)
 	escaped := strings.repeat(`\u0001`, 80, context.temp_allocator)
 	h.value = depth_case_chain(13, obj(fv("\n\"\\", gql.v_str(text))))
-	wire := depth_case_list_wire(13, fmt.tprintf(`{"\n\"\\":"%s"}`, escaped))
+	escaped_obj := strings.concatenate({`{"\n\"\\":"`, escaped, `"}`}, context.temp_allocator)
+	wire := depth_case_list_wire(13, escaped_obj)
 	want := depth_case_data("deep", wire)
 	testing.expect_value(t, len(want), 535)
 	limits := depth_case_Limits
@@ -120,7 +122,10 @@ depth_case_escaped_and_reserved_bytes :: proc(t: ^testing.T) {
 	h.error_field = "plain"
 	h.value = depth_case_chain(13, gql.v_str(strings.repeat("x", 364, context.temp_allocator)))
 	wire = depth_case_list_wire(13, fmt.tprintf(`"%s"`, strings.repeat("x", 364, context.temp_allocator)))
-	want = fmt.tprintf(`{"data":{"plain":null,"deep":%s},"errors":[{"message":"Resolver failed","path":["plain"],"extensions":{"code":"RESOLVER"}}]}`, wire)
+	want = strings.concatenate({
+		`{"data":{"plain":null,"deep":`, wire,
+		`},"errors":[{"message":"Resolver failed","path":["plain"],"extensions":{"code":"RESOLVER"}}]}`,
+	}, context.temp_allocator)
 	testing.expect_value(t, len(want), 512)
 	limits.response_bytes = 512
 	depth_case_expect(t, &s, &h, depth_case_query("{ plain deep(extend: true) }"), want,
@@ -189,10 +194,11 @@ depth_case_preinspection_and_provisional_bytes :: proc(t: ^testing.T) {
 	// The first field alone fills the response, including the final brace.
 	// There is room for the next comma in the data buffer, but not its key.
 	alias := strings.repeat("a", 497, context.temp_allocator)
-	depth_case_limited(t, &s, &h, depth_case_query(fmt.tprintf("{ %s: small deep(extend: true) z: small }", alias)),
+	deep_body := strings.concatenate({`{"query":"{ `, alias, `: small deep(extend: true) z: small }"}`}, context.temp_allocator)
+	depth_case_limited(t, &s, &h, deep_body,
 		"a:small:- a:deep:T a:small:- r:small:- r:deep:T", .Response_Bytes, limits)
 
-	body := depth_case_query(fmt.tprintf("{ %s: small required(extend: true) z: small }", alias))
+	body := strings.concatenate({`{"query":"{ `, alias, `: small required(extend: true) z: small }"}`}, context.temp_allocator)
 	events :: "a:small:- a:required:T a:small:- r:small:- r:required:T"
 	h.error_field = "required"
 	depth_case_expect(t, &s, &h, body,
@@ -224,8 +230,9 @@ depth_case_sticky_scratch_failure :: proc(t: ^testing.T) {
 	a := mem.Allocator{procedure = fail_alloc_proc, data = &fail}
 	h.caller = a
 	h.fail = &fail
-	body := depth_case_query("{ small required(extend: true) z: small }")
+	body :: `{"query":"{ small required(extend: true) z: small }"}`
 	resp, err := gql.execute_json_with_result_depths(&s, &principal_token, transmute([]byte)body, depth_case_Limits, a)
+	defer gql.destroy_response(&resp, a)
 	testing.expect(t, h.scratch_refused && fail.failed)
 	testing.expect_value(t, err, gql.Exec_Error.Out_Of_Memory)
 	testing.expect(t, resp.body == nil && resp.outcome == .Data && resp.code == .None && resp.limit == .None)

@@ -81,21 +81,29 @@ raw_adapt_execute :: proc(ctx, principal: rawptr, body: []byte, limits: gql.Limi
 	return response, err
 }
 
-raw_adapt_read_reply :: proc(t: ^testing.T, client: net.TCP_Socket, storage: []byte) -> string {
+raw_adapt_read_reply :: proc(t: ^testing.T, client: net.TCP_Socket, storage: []byte) -> (string, bool) {
+	// The Darwin core:net timeout path packs fractional durations into a
+	// timeval, and setting the remaining receive timeout can fail. Use a
+	// nonblocking socket and keep the deadline in monotonic time.
+	if err := net.set_blocking(client, false); !testing.expectf(t, err == nil, "could not set nonblocking reply reads: %v", err) {
+		return "", false
+	}
 	start := time.tick_now()
 	filled := 0
 	for filled < len(storage) {
 		remaining := raw_adapt_io_timeout - time.tick_since(start)
-		if !testing.expect(t, remaining > 0, "reply did not reach EOF before the deadline") {return ""}
-		// Socket APIs round short durations down, where zero disables timeout.
-		if !testing.expect(t, net.set_option(client, .Receive_Timeout, max(time.Millisecond, remaining)) == nil) {return ""}
+		if !testing.expect(t, remaining > 0, "reply did not reach EOF before the deadline") {return "", false}
 		n, err := net.recv_tcp(client, storage[filled:])
-		if !testing.expectf(t, err == nil, "expected a graceful EOF, received %v", err) {return ""}
-		if n == 0 {return string(storage[:filled])}
+		if err == .Would_Block {
+			time.sleep(min(time.Millisecond, remaining))
+			continue
+		}
+		if !testing.expectf(t, err == nil, "expected a graceful EOF, received %v", err) {return "", false}
+		if n == 0 {return string(storage[:filled]), true}
 		filled += n
 	}
 	testing.expect(t, false, "reply must fit in the buffer and end with EOF")
-	return string(storage[:filled])
+	return "", false
 }
 
 raw_adapt_http_run :: proc(
@@ -143,7 +151,8 @@ raw_adapt_http_run :: proc(
 	life_clean(t, track, left)
 
 	storage: [1024]byte
-	reply := raw_adapt_read_reply(t, client, storage[:])
+	reply, read_ok := raw_adapt_read_reply(t, client, storage[:])
+	if !read_ok {return probe}
 	reply_head, body := split_reply(t, reply)
 	testing.expect(t, strings.contains(reply_head, fmt.tprintf("\r\nContent-Length: %d\r\n", len(body))))
 	expect_status_line(t, reply_head, status)
